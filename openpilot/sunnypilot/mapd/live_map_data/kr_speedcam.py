@@ -1,19 +1,37 @@
-"""Offline Korean national speed-camera lookup for sunnypilot liveMapDataSP."""
+"""Offline Korean national speed-camera lookup with section-enforcement & HA config sync."""
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
+import threading
+import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 from openpilot.common.constants import CV
 
 DB_PATH = Path("/data/sunnypilot-collector/kr_speedcams.sqlite3")
+COLLECTOR_CFG_PATH = Path("/data/sunnypilot-collector/config.json")
+LOCAL_CFG_PATH = Path("/data/sunnypilot-collector/speedcam_config.json")
+
 MAX_LOOKAHEAD_M = 600.0
 MIN_LOOKAHEAD_M = 15.0
+PASS_THRESHOLD_M = 50.0
 MAX_BEARING_DIFF_DEG = 28.0
 MAX_LATERAL_M = 25.0
 EARTH_R_M = 6371000.0
+
+DEFAULT_CFG: dict[str, Any] = {
+  "enabled": True,
+  "fixed_speed": True,
+  "signal_speed": True,
+  "section_speed": True,
+  "school_zone": True,
+  "other_cam": True,
+  "offset_kph": 0,
+}
 
 
 def _haversine_bearing(lat1: float, lon1: float, lat2: float, lon2: float) -> tuple[float, float]:
@@ -39,6 +57,57 @@ class KrSpeedCamLookup:
   def __init__(self, db_path: Path = DB_PATH) -> None:
     self._db_path = db_path
     self._conn: sqlite3.Connection | None = None
+    self._lock = threading.Lock()
+    self._cfg: dict[str, Any] = dict(DEFAULT_CFG)
+    self._load_local_cfg()
+    self._active_section: dict[str, Any] | None = None
+    self._last_pos: tuple[float, float] | None = None
+
+    t = threading.Thread(target=self._cfg_sync_loop, name="kr_speedcam_cfg_sync", daemon=True)
+    t.start()
+
+  def _load_local_cfg(self) -> None:
+    try:
+      if LOCAL_CFG_PATH.exists():
+        raw = json.loads(LOCAL_CFG_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+          with self._lock:
+            for k in DEFAULT_CFG:
+              if k in raw:
+                self._cfg[k] = int(raw[k]) if k == "offset_kph" else bool(raw[k])
+    except Exception:
+      pass
+
+  def _cfg_sync_loop(self) -> None:
+    while True:
+      try:
+        if COLLECTOR_CFG_PATH.exists():
+          cc = json.loads(COLLECTOR_CFG_PATH.read_text(encoding="utf-8"))
+          token = str(cc.get("token") or "")
+          endpoints = cc.get("endpoints") or []
+          if token and endpoints:
+            for ep in endpoints:
+              base = str(ep).rstrip("/")
+              if base.endswith("/upload"):
+                base = base[:-7]
+              url = f"{base}/speedcam_config"
+              req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+              try:
+                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                  if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(data, dict):
+                      with self._lock:
+                        for k in DEFAULT_CFG:
+                          if k in data:
+                            self._cfg[k] = int(data[k]) if k == "offset_kph" else bool(data[k])
+                      LOCAL_CFG_PATH.write_text(json.dumps(self._cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                      break
+              except Exception:
+                continue
+      except Exception:
+        pass
+      time.sleep(30.0)
 
   def _get_conn(self) -> sqlite3.Connection | None:
     if self._conn is not None:
@@ -52,49 +121,117 @@ class KrSpeedCamLookup:
       self._conn = None
       return None
 
+  @staticmethod
+  def _allow_cam(cfg: dict[str, Any], limit_kph: int, cam_type: str, sec_pos: int) -> bool:
+    if sec_pos > 0 and not cfg.get("section_speed", True):
+      return False
+    if limit_kph <= 30 and not cfg.get("school_zone", True):
+      return False
+    ct = cam_type.strip()
+    if ct in ("1", "01"):
+      return bool(cfg.get("fixed_speed", True))
+    if ct in ("2", "02", "01+02", "1+2"):
+      return bool(cfg.get("signal_speed", True))
+    if sec_pos > 0:
+      return True
+    return bool(cfg.get("other_cam", True))
+
   def lookup(self, lat: float, lon: float, bearing_deg: float) -> dict[str, Any] | None:
+    with self._lock:
+      cfg = dict(self._cfg)
+    if not cfg.get("enabled", True):
+      self._active_section = None
+      return None
+
     conn = self._get_conn()
-    if conn is None:
+    if conn is None or not (32.0 <= lat <= 39.5 and 124.0 <= lon <= 132.0):
       return None
-    if not (32.0 <= lat <= 39.5 and 124.0 <= lon <= 132.0):
-      return None
+
+    # Update traveled distance if inside an active section enforcement zone
+    step_m = 0.0
+    if self._last_pos is not None:
+      step_m, _ = _haversine_bearing(self._last_pos[0], self._last_pos[1], lat, lon)
+      if step_m > 250.0:
+        step_m = 0.0
+    self._last_pos = (lat, lon)
+
+    if self._active_section is not None:
+      if not cfg.get("section_speed", True):
+        self._active_section = None
+      else:
+        self._active_section["traveled_m"] += step_m
+        if self._active_section["traveled_m"] > self._active_section["max_m"]:
+          self._active_section = None
 
     dlat = MAX_LOOKAHEAD_M / 111320.0
     dlon = MAX_LOOKAHEAD_M / (111320.0 * max(0.2, math.cos(math.radians(lat))))
 
     try:
       rows = conn.execute(
-        "SELECT lat, lon, limit_kph, cam_type, road_name FROM cams WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?",
+        "SELECT lat, lon, limit_kph, cam_type, section_pos, section_len_km, road_name FROM cams "
+        "WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?",
         (lat - dlat, lat + dlat, lon - dlon, lon + dlon),
       ).fetchall()
     except Exception:
       return None
 
+    offset_kph = int(cfg.get("offset_kph", 0))
     best: dict[str, Any] | None = None
     best_score = 1e9
 
-    for clat, clon, limit_kph, cam_type, road_name in rows:
+    for clat, clon, limit_kph, cam_type, sec_pos, sec_len_km, road_name in rows:
       dist_m, cam_brg = _haversine_bearing(lat, lon, clat, clon)
+      ang = _signed_angle_diff(cam_brg, bearing_deg)
+      lateral_m = abs(dist_m * math.sin(math.radians(ang)))
+
+      # Check section start/end gate pass within PASS_THRESHOLD_M
+      if dist_m <= PASS_THRESHOLD_M and abs(ang) <= 60.0 and lateral_m <= MAX_LATERAL_M:
+        if sec_pos == 1 and cfg.get("section_speed", True):
+          max_m = max(800.0, float(sec_len_km or 2.0) * 1150.0)
+          self._active_section = {
+            "limit_kph": int(limit_kph),
+            "max_m": max_m,
+            "traveled_m": 0.0,
+            "road_name": str(road_name or ""),
+          }
+        elif sec_pos == 2 and self._active_section is not None and self._active_section["traveled_m"] > 150.0:
+          self._active_section = None
+
       if dist_m < MIN_LOOKAHEAD_M or dist_m > MAX_LOOKAHEAD_M:
         continue
-      ang = _signed_angle_diff(cam_brg, bearing_deg)
-      if abs(ang) > MAX_BEARING_DIFF_DEG:
+      if abs(ang) > MAX_BEARING_DIFF_DEG or lateral_m > MAX_LATERAL_M:
         continue
-      lateral_m = abs(dist_m * math.sin(math.radians(ang)))
-      if lateral_m > MAX_LATERAL_M:
+      if not self._allow_cam(cfg, int(limit_kph), str(cam_type), int(sec_pos)):
         continue
 
-      # Prefer cameras on the right/ego side in Korea (RHT) and closer ahead
       right_penalty = 0.0 if ang >= -4.0 else 8.0
       score = dist_m + lateral_m * 1.5 + right_penalty
       if score < best_score:
         best_score = score
+        eff_kph = max(20, int(limit_kph) + offset_kph)
         best = {
-          "next_speed_limit_ms": float(limit_kph) * CV.KPH_TO_MS,
+          "next_speed_limit_ms": float(eff_kph) * CV.KPH_TO_MS,
           "next_distance_m": round(dist_m, 1),
-          "limit_kph": int(limit_kph),
+          "limit_kph": eff_kph,
           "cam_type": str(cam_type),
+          "section_pos": int(sec_pos),
           "road_name": str(road_name or ""),
         }
+
+    # If inside an active section-enforcement zone, maintain section speed limit
+    if self._active_section is not None:
+      sec_kph = max(20, int(self._active_section["limit_kph"]) + offset_kph)
+      sec_ms = float(sec_kph) * CV.KPH_TO_MS
+      if best is not None and best["next_speed_limit_ms"] < sec_ms:
+        return best
+      end_dist = best["next_distance_m"] if (best is not None and best.get("section_pos") == 2) else 200.0
+      return {
+        "next_speed_limit_ms": sec_ms,
+        "next_distance_m": end_dist,
+        "limit_kph": sec_kph,
+        "cam_type": "section",
+        "section_pos": 1,
+        "road_name": self._active_section.get("road_name", ""),
+      }
 
     return best
