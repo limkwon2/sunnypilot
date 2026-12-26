@@ -51,26 +51,28 @@ class LongitudinalPlannerSP:
     self.output_a_target = 0.
     self.stop_hold = StopHold()
     self._kr_cam_last_check = 0.0
-    self._kr_cam_target_ms = 0.0
+    self._kr_cam_data: dict = {}
+    self._kr_cam_active_sig = ""
+    self._kr_cam_confirmed = False
 
-  def _read_kr_speedcam_target(self) -> float:
+  def _read_kr_speedcam_target(self) -> dict:
     now = time.monotonic()
     if (now - self._kr_cam_last_check) < 0.2:
-      return self._kr_cam_target_ms
+      return self._kr_cam_data
     self._kr_cam_last_check = now
     path = "/dev/shm/kr_speedcam_target.json"
     try:
       if not os.path.exists(path):
-        self._kr_cam_target_ms = 0.0
-        return 0.0
+        self._kr_cam_data = {}
+        return self._kr_cam_data
       data = json.loads(open(path, "r", encoding="ascii").read())
       if (time.time() - float(data.get("ts") or 0.0)) < 3.0:
-        self._kr_cam_target_ms = float(data.get("target_ms") or 0.0)
+        self._kr_cam_data = data
       else:
-        self._kr_cam_target_ms = 0.0
+        self._kr_cam_data = {}
     except Exception:
-      self._kr_cam_target_ms = 0.0
-    return self._kr_cam_target_ms
+      self._kr_cam_data = {}
+    return self._kr_cam_data
 
   # LongitudinalPlanner assigns this every frame: a release shorter than the debounce keeps the stop
   @property
@@ -107,9 +109,28 @@ class LongitudinalPlannerSP:
       LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),
     }
 
-    kr_target = self._read_kr_speedcam_target() if (long_enabled and not long_override) else 0.0
-    if 0.0 < kr_target < targets[LongitudinalPlanSource.speedLimitAssist][0]:
-      targets[LongitudinalPlanSource.speedLimitAssist] = (kr_target, a_ego)
+    kr_data = self._read_kr_speedcam_target() if long_enabled else {}
+    kr_target = float(kr_data.get("target_ms") or 0.0)
+    if kr_target <= 0.0 or not long_enabled:
+      self._kr_cam_active_sig = ""
+      self._kr_cam_confirmed = False
+    else:
+      sig = str(kr_data.get("sig") or "")
+      confirm_req = bool(kr_data.get("confirm_before_decel", False))
+      if sig != self._kr_cam_active_sig:
+        self._kr_cam_active_sig = sig
+        self._kr_cam_confirmed = not confirm_req
+      elif not confirm_req:
+        self._kr_cam_confirmed = True
+      if confirm_req and not self._kr_cam_confirmed:
+        for be in CS.buttonEvents:
+          if be.type in (structs.CarState.ButtonEvent.Type.decelCruise, structs.CarState.ButtonEvent.Type.setCruise):
+            self._kr_cam_confirmed = True
+            break
+      if not self._kr_cam_confirmed and kr_target < v_cruise:
+        self.events_sp.add(custom.OnroadEventSP.EventName.speedLimitPreActive)
+      elif self._kr_cam_confirmed and not long_override and kr_target < targets[LongitudinalPlanSource.speedLimitAssist][0]:
+        targets[LongitudinalPlanSource.speedLimitAssist] = (kr_target, a_ego)
 
     self.source = min(targets, key=lambda k: targets[k][0])
     self.output_v_target, self.output_a_target = targets[self.source]
