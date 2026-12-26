@@ -69,6 +69,7 @@ class KrSpeedCamLookup:
     self._cfg: dict[str, Any] = dict(DEFAULT_CFG)
     self._load_local_cfg()
     self._active_section: dict[str, Any] | None = None
+    self._held_cam: dict[str, Any] | None = None
     self._last_pos: tuple[float, float] | None = None
     self._overspeed_active = False
     self._last_shm_ts = 0.0
@@ -205,11 +206,14 @@ class KrSpeedCamLookup:
       cfg = dict(self._cfg)
     if not cfg.get("enabled", True):
       self._active_section = None
+      self._held_cam = None
       return None
 
     conn = self._get_conn()
     if conn is None or not (32.0 <= lat <= 39.5 and 124.0 <= lon <= 132.0):
       return None
+
+    now_mono = time.monotonic()
 
     # Update traveled distance if inside an active section enforcement zone
     step_m = 0.0
@@ -224,7 +228,8 @@ class KrSpeedCamLookup:
         self._active_section = None
       else:
         self._active_section["traveled_m"] += step_m
-        if self._active_section["traveled_m"] > self._active_section["max_m"]:
+        elapsed_s = now_mono - self._active_section["started_mono"]
+        if self._active_section["traveled_m"] > self._active_section["max_m"] or elapsed_s > self._active_section["max_s"]:
           self._active_section = None
 
     dlat = MAX_LOOKAHEAD_M / 111320.0
@@ -241,6 +246,7 @@ class KrSpeedCamLookup:
 
     offset_kph = int(cfg.get("offset_kph", 0))
     best: dict[str, Any] | None = None
+    best_coord: tuple[float, float] | None = None
     best_score = 1e9
 
     for clat, clon, limit_kph, cam_type, sec_pos, sec_len_km, road_name in rows:
@@ -248,26 +254,36 @@ class KrSpeedCamLookup:
       ang = _signed_angle_diff(cam_brg, bearing_deg)
       lateral_m = abs(dist_m * math.sin(math.radians(ang)))
 
+      allowed = self._allow_cam(cfg, int(limit_kph), str(cam_type), int(sec_pos))
+
       # Check section start/end gate pass within PASS_THRESHOLD_M
-      if dist_m <= PASS_THRESHOLD_M and abs(ang) <= 60.0 and lateral_m <= MAX_LATERAL_M:
+      if allowed and dist_m <= PASS_THRESHOLD_M and abs(ang) <= 60.0 and lateral_m <= MAX_LATERAL_M:
         if sec_pos == 1 and cfg.get("section_speed", True):
-          max_m = max(800.0, float(sec_len_km or 2.0) * 1150.0)
-          self._active_section = {
-            "limit_kph": int(limit_kph),
-            "max_m": max_m,
-            "traveled_m": 0.0,
-            "road_name": str(road_name or ""),
-          }
+          if self._active_section is None or self._active_section["traveled_m"] >= 150.0:
+            raw_len = float(sec_len_km or 0.0)
+            if raw_len > 100.0:
+              raw_len = raw_len / 1000.0  # handle meter-entered CSV rows (e.g. 18637 -> 18.637 km)
+            len_km = min(30.0, raw_len) if raw_len > 0.0 else 2.0
+            max_m = max(800.0, len_km * 1150.0)
+            max_s = max(180.0, max_m / 6.0)
+            self._active_section = {
+              "limit_kph": int(limit_kph),
+              "max_m": max_m,
+              "max_s": max_s,
+              "started_mono": now_mono,
+              "traveled_m": 0.0,
+              "road_name": str(road_name or ""),
+            }
         elif sec_pos == 2 and self._active_section is not None and self._active_section["traveled_m"] > 150.0:
           self._active_section = None
 
       if dist_m < MIN_LOOKAHEAD_M or dist_m > MAX_LOOKAHEAD_M:
         continue
       max_ang = 32.0 if dist_m > 120.0 else MAX_BEARING_DIFF_DEG
-      max_lat = max(MAX_LATERAL_M, min(160.0, dist_m * 0.30))
+      max_lat = max(MAX_LATERAL_M, min(75.0, dist_m * 0.25))
       if abs(ang) > max_ang or lateral_m > max_lat:
         continue
-      if not self._allow_cam(cfg, int(limit_kph), str(cam_type), int(sec_pos)):
+      if not allowed:
         continue
 
       right_penalty = 0.0 if ang >= -4.0 else 8.0
@@ -275,6 +291,7 @@ class KrSpeedCamLookup:
       if score < best_score:
         best_score = score
         eff_kph = max(20, int(limit_kph) + offset_kph)
+        best_coord = (float(clat), float(clon))
         best = {
           "next_speed_limit_ms": float(eff_kph) * CV.KPH_TO_MS,
           "next_distance_m": round(dist_m, 1),
@@ -284,6 +301,24 @@ class KrSpeedCamLookup:
           "section_pos": int(sec_pos),
           "road_name": str(road_name or ""),
         }
+
+    # Short hysteresis hold (<= 2.0s) & keep active inside <15m until actually passed (|ang| > 95 deg)
+    if best is not None and best_coord is not None:
+      self._held_cam = {
+        "cam": dict(best),
+        "lat": best_coord[0],
+        "lon": best_coord[1],
+        "seen_mono": now_mono,
+      }
+    elif self._held_cam is not None:
+      hc = self._held_cam
+      d_now, brg_now = _haversine_bearing(lat, lon, hc["lat"], hc["lon"])
+      ang_now = _signed_angle_diff(brg_now, bearing_deg)
+      if (now_mono - hc["seen_mono"]) <= 2.0 and d_now <= (MAX_LOOKAHEAD_M + 20.0) and abs(ang_now) <= 95.0:
+        best = dict(hc["cam"])
+        best["next_distance_m"] = round(d_now, 1)
+      else:
+        self._held_cam = None
 
     # If inside an active section-enforcement zone, maintain section speed limit
     if self._active_section is not None:
