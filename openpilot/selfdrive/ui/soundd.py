@@ -1,5 +1,6 @@
 import math
 import numpy as np
+import os
 import time
 import wave
 
@@ -90,6 +91,7 @@ class Soundd(QuietMode):
 
     self.selfdrive_timeout_alert = False
     self.pending_stop = False
+    self.kr_overspeed_frame = 0
 
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
 
@@ -107,6 +109,17 @@ class Soundd(QuietMode):
 
         length = wavefile.getnframes()
         self.loaded_sounds[sound] = np.frombuffer(wavefile.readframes(length), dtype=np.int16).astype(np.float32) / (2**16/2)
+
+    self.kr_overspeed_sound: np.ndarray | None = None
+    try:
+      wav_path = "/data/sunnypilot-collector/airbus_overspeed.wav"
+      if os.path.exists(wav_path):
+        with wave.open(wav_path, 'r') as wf:
+          if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == SAMPLE_RATE:
+            length = wf.getnframes()
+            self.kr_overspeed_sound = np.frombuffer(wf.readframes(length), dtype=np.int16).astype(np.float32) / (2**16/2)
+    except Exception:
+      self.kr_overspeed_sound = None
 
   def get_sound_data(self, frames): # get "frames" worth of data from the current alert sound, looping when required
 
@@ -132,6 +145,26 @@ class Soundd(QuietMode):
           self.current_alert = AudibleAlert.none
           self.pending_stop = False
           break
+      return ret * self.current_volume
+
+    if self.kr_overspeed_sound is not None:
+      try:
+        shm_path = "/dev/shm/kr_overspeed_active"
+        if os.path.exists(shm_path) and (time.time() - os.path.getmtime(shm_path)) < 2.5:
+          snd = self.kr_overspeed_sound
+          written = 0
+          pos = self.kr_overspeed_frame % len(snd)
+          while written < frames:
+            avail = len(snd) - pos
+            take = min(avail, frames - written)
+            ret[written:written+take] = snd[pos:pos+take]
+            written += take
+            self.kr_overspeed_frame += take
+            pos = self.kr_overspeed_frame % len(snd)
+          return ret * max(0.35, self.current_volume)
+      except Exception:
+        pass
+    self.kr_overspeed_frame = 0
 
     return ret * self.current_volume
 
