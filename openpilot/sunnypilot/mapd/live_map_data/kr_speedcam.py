@@ -74,6 +74,8 @@ class KrSpeedCamLookup:
     self._overspeed_active = False
     self._last_shm_ts = 0.0
     self._last_target_shm_ts = 0.0
+    self._last_synced_rev = 0
+    self._load_local_cfg()
 
     t = threading.Thread(target=self._cfg_sync_loop, name="kr_speedcam_cfg_sync", daemon=True)
     t.start()
@@ -87,6 +89,8 @@ class KrSpeedCamLookup:
             for k in DEFAULT_CFG:
               if k in raw:
                 self._cfg[k] = int(raw[k]) if k in ("offset_kph", "overspeed_margin_kph") else bool(raw[k])
+            if "rev" in raw:
+              self._last_synced_rev = int(raw["rev"] or 0)
     except Exception:
       pass
 
@@ -107,6 +111,8 @@ class KrSpeedCamLookup:
               if not parsed.scheme or not parsed.netloc:
                 continue
               url = f"{parsed.scheme}://{parsed.netloc}/api/sunnypilot_arteon/speedcam_config"
+              if self._last_synced_rev > 0:
+                url = f"{url}?ack_rev={self._last_synced_rev}"
               if url in seen_bases:
                 continue
               seen_bases.add(url)
@@ -120,13 +126,24 @@ class KrSpeedCamLookup:
                         for k in DEFAULT_CFG:
                           if k in data:
                             self._cfg[k] = int(data[k]) if k in ("offset_kph", "overspeed_margin_kph") else bool(data[k])
-                      LOCAL_CFG_PATH.write_text(json.dumps(self._cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                        out = dict(self._cfg)
+                        new_rev = int(data.get("rev") or 0)
+                        if new_rev > 0:
+                          out["rev"] = new_rev
+                      LOCAL_CFG_PATH.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+                      if new_rev > self._last_synced_rev:
+                        self._last_synced_rev = new_rev
+                        ack_url = f"{parsed.scheme}://{parsed.netloc}/api/sunnypilot_arteon/speedcam_config?ack_rev={new_rev}"
+                        try:
+                          urllib.request.urlopen(urllib.request.Request(ack_url, headers={"Authorization": f"Bearer {token}"}), timeout=3.0).read()
+                        except Exception:
+                          pass
                       break
               except Exception:
                 continue
       except Exception:
         pass
-      time.sleep(30.0)
+      time.sleep(10.0)
 
   def _get_conn(self) -> sqlite3.Connection | None:
     if self._conn is not None:
