@@ -91,7 +91,7 @@ class KrSpeedCamLookup:
       try:
         if COLLECTOR_CFG_PATH.exists():
           cc = json.loads(COLLECTOR_CFG_PATH.read_text(encoding="utf-8"))
-          token = str(cc.get("token") or "")
+          token = str(cc.get("terminal_token") or cc.get("token") or "")
           endpoints = list(cc.get("endpoints") or [])
           for k in ("wifi_url", "lte_url"):
             if cc.get(k):
