@@ -18,6 +18,7 @@ DB_PATH = Path("/data/sunnypilot-collector/kr_speedcams.sqlite3")
 COLLECTOR_CFG_PATH = Path("/data/sunnypilot-collector/config.json")
 LOCAL_CFG_PATH = Path("/data/sunnypilot-collector/speedcam_config.json")
 OVERSPEED_SHM_PATH = Path("/dev/shm/kr_overspeed_active")
+TARGET_SHM_PATH = Path("/dev/shm/kr_speedcam_target.json")
 
 MAX_LOOKAHEAD_M = 600.0
 MIN_LOOKAHEAD_M = 15.0
@@ -70,6 +71,7 @@ class KrSpeedCamLookup:
     self._last_pos: tuple[float, float] | None = None
     self._overspeed_active = False
     self._last_shm_ts = 0.0
+    self._last_target_shm_ts = 0.0
 
     t = threading.Thread(target=self._cfg_sync_loop, name="kr_speedcam_cfg_sync", daemon=True)
     t.start()
@@ -172,6 +174,21 @@ class KrSpeedCamLookup:
         if OVERSPEED_SHM_PATH.exists():
           OVERSPEED_SHM_PATH.unlink(missing_ok=True)
         self._last_shm_ts = 0.0
+    except Exception:
+      pass
+    try:
+      target_ms = float(res.get("next_speed_limit_ms") or 0.0) if (res is not None and cfg.get("enabled", True)) else 0.0
+      if target_ms > 0.0:
+        if (now - self._last_target_shm_ts) >= 0.25 or not TARGET_SHM_PATH.exists():
+          TARGET_SHM_PATH.write_text(
+            json.dumps({"target_ms": target_ms, "limit_kph": int(res.get("limit_kph") or 0), "ts": time.time()}),
+            encoding="ascii",
+          )
+          self._last_target_shm_ts = now
+      else:
+        if TARGET_SHM_PATH.exists():
+          TARGET_SHM_PATH.unlink(missing_ok=True)
+        self._last_target_shm_ts = 0.0
     except Exception:
       pass
 
