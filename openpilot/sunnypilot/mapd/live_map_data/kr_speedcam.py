@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+import subprocess
 import threading
 import time
 import urllib.request
@@ -15,6 +16,7 @@ from openpilot.common.constants import CV
 DB_PATH = Path("/data/sunnypilot-collector/kr_speedcams.sqlite3")
 COLLECTOR_CFG_PATH = Path("/data/sunnypilot-collector/config.json")
 LOCAL_CFG_PATH = Path("/data/sunnypilot-collector/speedcam_config.json")
+AIRBUS_WAV_PATH = Path("/data/sunnypilot-collector/airbus_overspeed.wav")
 
 MAX_LOOKAHEAD_M = 600.0
 MIN_LOOKAHEAD_M = 15.0
@@ -31,6 +33,9 @@ DEFAULT_CFG: dict[str, Any] = {
   "school_zone": True,
   "other_cam": True,
   "offset_kph": 0,
+  "overspeed_alert": True,
+  "overspeed_margin_kph": 5,
+  "mute_manual_drive": False,
 }
 
 
@@ -62,9 +67,23 @@ class KrSpeedCamLookup:
     self._load_local_cfg()
     self._active_section: dict[str, Any] | None = None
     self._last_pos: tuple[float, float] | None = None
+    self._overspeed_active = False
 
     t = threading.Thread(target=self._cfg_sync_loop, name="kr_speedcam_cfg_sync", daemon=True)
     t.start()
+    t_snd = threading.Thread(target=self._sound_loop, name="kr_speedcam_airbus", daemon=True)
+    t_snd.start()
+
+  def _sound_loop(self) -> None:
+    while True:
+      if self._overspeed_active and AIRBUS_WAV_PATH.exists():
+        try:
+          subprocess.run(["aplay", "-q", str(AIRBUS_WAV_PATH)], timeout=2.0, check=False)
+        except Exception:
+          pass
+        time.sleep(0.18)
+      else:
+        time.sleep(0.25)
 
   def _load_local_cfg(self) -> None:
     try:
@@ -74,7 +93,7 @@ class KrSpeedCamLookup:
           with self._lock:
             for k in DEFAULT_CFG:
               if k in raw:
-                self._cfg[k] = int(raw[k]) if k == "offset_kph" else bool(raw[k])
+                self._cfg[k] = int(raw[k]) if k in ("offset_kph", "overspeed_margin_kph") else bool(raw[k])
     except Exception:
       pass
 
@@ -100,7 +119,7 @@ class KrSpeedCamLookup:
                       with self._lock:
                         for k in DEFAULT_CFG:
                           if k in data:
-                            self._cfg[k] = int(data[k]) if k == "offset_kph" else bool(data[k])
+                            self._cfg[k] = int(data[k]) if k in ("offset_kph", "overspeed_margin_kph") else bool(data[k])
                       LOCAL_CFG_PATH.write_text(json.dumps(self._cfg, ensure_ascii=False, indent=2), encoding="utf-8")
                       break
               except Exception:
@@ -135,6 +154,19 @@ class KrSpeedCamLookup:
     if sec_pos > 0:
       return True
     return bool(cfg.get("other_cam", True))
+
+  def update_overspeed_state(self, res: dict[str, Any] | None, v_ego_kph: float | None, cruise_enabled: bool | None) -> None:
+    with self._lock:
+      cfg = dict(self._cfg)
+    if res is None or v_ego_kph is None or not cfg.get("enabled", True) or not cfg.get("overspeed_alert", True):
+      self._overspeed_active = False
+      return
+    if cfg.get("mute_manual_drive", False) and cruise_enabled is False:
+      self._overspeed_active = False
+      return
+    raw_kph = float(res.get("raw_limit_kph") or res.get("limit_kph") or 0)
+    margin = float(cfg.get("overspeed_margin_kph", 5))
+    self._overspeed_active = (raw_kph > 0) and (v_ego_kph > (raw_kph + margin))
 
   def lookup(self, lat: float, lon: float, bearing_deg: float) -> dict[str, Any] | None:
     with self._lock:
@@ -213,6 +245,7 @@ class KrSpeedCamLookup:
           "next_speed_limit_ms": float(eff_kph) * CV.KPH_TO_MS,
           "next_distance_m": round(dist_m, 1),
           "limit_kph": eff_kph,
+          "raw_limit_kph": int(limit_kph),
           "cam_type": str(cam_type),
           "section_pos": int(sec_pos),
           "road_name": str(road_name or ""),
@@ -220,7 +253,8 @@ class KrSpeedCamLookup:
 
     # If inside an active section-enforcement zone, maintain section speed limit
     if self._active_section is not None:
-      sec_kph = max(20, int(self._active_section["limit_kph"]) + offset_kph)
+      raw_sec_kph = int(self._active_section["limit_kph"])
+      sec_kph = max(20, raw_sec_kph + offset_kph)
       sec_ms = float(sec_kph) * CV.KPH_TO_MS
       if best is not None and best["next_speed_limit_ms"] < sec_ms:
         return best
@@ -229,6 +263,7 @@ class KrSpeedCamLookup:
         "next_speed_limit_ms": sec_ms,
         "next_distance_m": end_dist,
         "limit_kph": sec_kph,
+        "raw_limit_kph": raw_sec_kph,
         "cam_type": "section",
         "section_pos": 1,
         "road_name": self._active_section.get("road_name", ""),
