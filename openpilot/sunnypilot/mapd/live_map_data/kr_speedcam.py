@@ -38,6 +38,7 @@ DEFAULT_CFG: dict[str, Any] = {
   "overspeed_alert": True,
   "overspeed_margin_kph": 5,
   "mute_manual_drive": False,
+  "confirm_before_decel": False,
 }
 
 
@@ -180,8 +181,15 @@ class KrSpeedCamLookup:
       target_ms = float(res.get("next_speed_limit_ms") or 0.0) if (res is not None and cfg.get("enabled", True)) else 0.0
       if target_ms > 0.0:
         if (now - self._last_target_shm_ts) >= 0.25 or not TARGET_SHM_PATH.exists():
+          sig = f"{res.get('cam_type')}:{res.get('raw_limit_kph')}:{res.get('section_pos')}:{res.get('road_name')}"
           TARGET_SHM_PATH.write_text(
-            json.dumps({"target_ms": target_ms, "limit_kph": int(res.get("limit_kph") or 0), "ts": time.time()}),
+            json.dumps({
+              "target_ms": target_ms,
+              "limit_kph": int(res.get("limit_kph") or 0),
+              "confirm_before_decel": bool(cfg.get("confirm_before_decel", False)),
+              "sig": sig,
+              "ts": time.time(),
+            }),
             encoding="ascii",
           )
           self._last_target_shm_ts = now
