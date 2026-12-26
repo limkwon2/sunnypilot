@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
-import subprocess
 import threading
 import time
 import urllib.request
@@ -16,7 +16,7 @@ from openpilot.common.constants import CV
 DB_PATH = Path("/data/sunnypilot-collector/kr_speedcams.sqlite3")
 COLLECTOR_CFG_PATH = Path("/data/sunnypilot-collector/config.json")
 LOCAL_CFG_PATH = Path("/data/sunnypilot-collector/speedcam_config.json")
-AIRBUS_WAV_PATH = Path("/data/sunnypilot-collector/airbus_overspeed.wav")
+OVERSPEED_SHM_PATH = Path("/dev/shm/kr_overspeed_active")
 
 MAX_LOOKAHEAD_M = 600.0
 MIN_LOOKAHEAD_M = 15.0
@@ -68,22 +68,10 @@ class KrSpeedCamLookup:
     self._active_section: dict[str, Any] | None = None
     self._last_pos: tuple[float, float] | None = None
     self._overspeed_active = False
+    self._last_shm_ts = 0.0
 
     t = threading.Thread(target=self._cfg_sync_loop, name="kr_speedcam_cfg_sync", daemon=True)
     t.start()
-    t_snd = threading.Thread(target=self._sound_loop, name="kr_speedcam_airbus", daemon=True)
-    t_snd.start()
-
-  def _sound_loop(self) -> None:
-    while True:
-      if self._overspeed_active and AIRBUS_WAV_PATH.exists():
-        try:
-          subprocess.run(["aplay", "-q", str(AIRBUS_WAV_PATH)], timeout=2.0, check=False)
-        except Exception:
-          pass
-        time.sleep(0.18)
-      else:
-        time.sleep(0.25)
 
   def _load_local_cfg(self) -> None:
     try:
@@ -158,15 +146,26 @@ class KrSpeedCamLookup:
   def update_overspeed_state(self, res: dict[str, Any] | None, v_ego_kph: float | None, cruise_enabled: bool | None) -> None:
     with self._lock:
       cfg = dict(self._cfg)
-    if res is None or v_ego_kph is None or not cfg.get("enabled", True) or not cfg.get("overspeed_alert", True):
-      self._overspeed_active = False
-      return
-    if cfg.get("mute_manual_drive", False) and cruise_enabled is False:
-      self._overspeed_active = False
-      return
-    raw_kph = float(res.get("raw_limit_kph") or res.get("limit_kph") or 0)
-    margin = float(cfg.get("overspeed_margin_kph", 5))
-    self._overspeed_active = (raw_kph > 0) and (v_ego_kph > (raw_kph + margin))
+    active = False
+    if res is not None and v_ego_kph is not None and cfg.get("enabled", True) and cfg.get("overspeed_alert", True):
+      if not (cfg.get("mute_manual_drive", False) and cruise_enabled is False):
+        raw_kph = float(res.get("raw_limit_kph") or res.get("limit_kph") or 0)
+        margin = float(cfg.get("overspeed_margin_kph", 5))
+        active = (raw_kph > 0) and (v_ego_kph > (raw_kph + margin))
+    self._overspeed_active = active
+    now = time.monotonic()
+    try:
+      if active:
+        if (now - self._last_shm_ts) >= 0.25 or not OVERSPEED_SHM_PATH.exists():
+          OVERSPEED_SHM_PATH.write_text("1", encoding="ascii")
+          os.utime(OVERSPEED_SHM_PATH, None)
+          self._last_shm_ts = now
+      else:
+        if OVERSPEED_SHM_PATH.exists():
+          OVERSPEED_SHM_PATH.unlink(missing_ok=True)
+        self._last_shm_ts = 0.0
+    except Exception:
+      pass
 
   def lookup(self, lat: float, lon: float, bearing_deg: float) -> dict[str, Any] | None:
     with self._lock:
@@ -231,7 +230,9 @@ class KrSpeedCamLookup:
 
       if dist_m < MIN_LOOKAHEAD_M or dist_m > MAX_LOOKAHEAD_M:
         continue
-      if abs(ang) > MAX_BEARING_DIFF_DEG or lateral_m > MAX_LATERAL_M:
+      max_ang = 32.0 if dist_m > 120.0 else MAX_BEARING_DIFF_DEG
+      max_lat = max(MAX_LATERAL_M, min(160.0, dist_m * 0.30))
+      if abs(ang) > max_ang or lateral_m > max_lat:
         continue
       if not self._allow_cam(cfg, int(limit_kph), str(cam_type), int(sec_pos)):
         continue
