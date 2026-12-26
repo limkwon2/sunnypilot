@@ -5,6 +5,10 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+import json
+import os
+import time
+
 from openpilot.cereal import messaging, custom
 from opendbc.car import structs
 from openpilot.common.constants import CV
@@ -46,6 +50,27 @@ class LongitudinalPlannerSP:
     self.output_v_target = 0.
     self.output_a_target = 0.
     self.stop_hold = StopHold()
+    self._kr_cam_last_check = 0.0
+    self._kr_cam_target_ms = 0.0
+
+  def _read_kr_speedcam_target(self) -> float:
+    now = time.monotonic()
+    if (now - self._kr_cam_last_check) < 0.2:
+      return self._kr_cam_target_ms
+    self._kr_cam_last_check = now
+    path = "/dev/shm/kr_speedcam_target.json"
+    try:
+      if not os.path.exists(path):
+        self._kr_cam_target_ms = 0.0
+        return 0.0
+      data = json.loads(open(path, "r", encoding="ascii").read())
+      if (time.time() - float(data.get("ts") or 0.0)) < 3.0:
+        self._kr_cam_target_ms = float(data.get("target_ms") or 0.0)
+      else:
+        self._kr_cam_target_ms = 0.0
+    except Exception:
+      self._kr_cam_target_ms = 0.0
+    return self._kr_cam_target_ms
 
   # LongitudinalPlanner assigns this every frame: a release shorter than the debounce keeps the stop
   @property
@@ -81,6 +106,10 @@ class LongitudinalPlannerSP:
       LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
       LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),
     }
+
+    kr_target = self._read_kr_speedcam_target() if (long_enabled and not long_override) else 0.0
+    if 0.0 < kr_target < targets[LongitudinalPlanSource.speedLimitAssist][0]:
+      targets[LongitudinalPlanSource.speedLimitAssist] = (kr_target, a_ego)
 
     self.source = min(targets, key=lambda k: targets[k][0])
     self.output_v_target, self.output_a_target = targets[self.source]
