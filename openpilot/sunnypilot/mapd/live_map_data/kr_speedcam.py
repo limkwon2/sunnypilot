@@ -7,6 +7,7 @@ import os
 import sqlite3
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -91,13 +92,20 @@ class KrSpeedCamLookup:
         if COLLECTOR_CFG_PATH.exists():
           cc = json.loads(COLLECTOR_CFG_PATH.read_text(encoding="utf-8"))
           token = str(cc.get("token") or "")
-          endpoints = cc.get("endpoints") or []
+          endpoints = list(cc.get("endpoints") or [])
+          for k in ("wifi_url", "lte_url"):
+            if cc.get(k):
+              endpoints.append(str(cc[k]))
           if token and endpoints:
+            seen_bases: set[str] = set()
             for ep in endpoints:
-              base = str(ep).rstrip("/")
-              if base.endswith("/upload"):
-                base = base[:-7]
-              url = f"{base}/speedcam_config"
+              parsed = urllib.parse.urlparse(str(ep))
+              if not parsed.scheme or not parsed.netloc:
+                continue
+              url = f"{parsed.scheme}://{parsed.netloc}/api/sunnypilot_arteon/speedcam_config"
+              if url in seen_bases:
+                continue
+              seen_bases.add(url)
               req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
               try:
                 with urllib.request.urlopen(req, timeout=4.0) as resp:
