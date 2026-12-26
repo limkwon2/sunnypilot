@@ -143,7 +143,7 @@ class KrSpeedCamLookup:
                 continue
       except Exception:
         pass
-      time.sleep(10.0)
+      time.sleep(3.0)
 
   def _get_conn(self) -> sqlite3.Connection | None:
     if self._conn is not None:
