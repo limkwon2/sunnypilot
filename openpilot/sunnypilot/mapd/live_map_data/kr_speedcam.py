@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -60,6 +61,26 @@ def _haversine_bearing(lat1: float, lon1: float, lat2: float, lon2: float) -> tu
 
 def _signed_angle_diff(target_deg: float, ego_deg: float) -> float:
   return (target_deg - ego_deg + 540.0) % 360.0 - 180.0
+
+
+def _norm_road(name: str) -> str:
+  s = re.sub(r"\([^)]*\)", "", str(name or ""))
+  return re.sub(r"[\s\-_·]+", "", s).strip().lower()
+
+
+def _road_match(osm_road: str, cam_road: str) -> bool:
+  a = _norm_road(osm_road)
+  b = _norm_road(cam_road)
+  if not a or not b:
+    return True
+  if a == b or a in b or b in a:
+    return True
+  for suf in ("고속국도", "고속도로", "선"):
+    if a.endswith(suf) and len(a) > len(suf) + 1:
+      a = a[: -len(suf)]
+    if b.endswith(suf) and len(b) > len(suf) + 1:
+      b = b[: -len(suf)]
+  return bool(a and b and (a == b or a in b or b in a))
 
 
 class KrSpeedCamLookup:
@@ -225,7 +246,7 @@ class KrSpeedCamLookup:
     except Exception:
       pass
 
-  def lookup(self, lat: float, lon: float, bearing_deg: float, v_kph: float | None = None, osm_limit_kph: float = 0.0) -> dict[str, Any] | None:
+  def lookup(self, lat: float, lon: float, bearing_deg: float, v_kph: float | None = None, osm_limit_kph: float = 0.0, osm_road_name: str = "") -> dict[str, Any] | None:
     with self._lock:
       cfg = dict(self._cfg)
     if not cfg.get("enabled", True):
@@ -262,7 +283,7 @@ class KrSpeedCamLookup:
 
     try:
       rows = conn.execute(
-        "SELECT lat, lon, limit_kph, cam_type, section_pos, section_len_km, road_name FROM cams "
+        "SELECT lat, lon, limit_kph, cam_type, section_pos, section_len_km, road_name, COALESCE(route_name, ''), COALESCE(road_kind, '') FROM cams "
         "WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?",
         (lat - dlat, lat + dlat, lon - dlon, lon + dlon),
       ).fetchall()
@@ -274,12 +295,17 @@ class KrSpeedCamLookup:
     best_coord: tuple[float, float] | None = None
     best_score = 1e9
 
-    for clat, clon, limit_kph, cam_type, sec_pos, sec_len_km, road_name in rows:
+    for clat, clon, limit_kph, cam_type, sec_pos, sec_len_km, road_name, route_name, road_kind in rows:
+      cam_road = str(route_name or road_name or "")
       dist_m, cam_brg = _haversine_bearing(lat, lon, clat, clon)
       ang = _signed_angle_diff(cam_brg, bearing_deg)
       lateral_m = abs(dist_m * math.sin(math.radians(ang)))
 
       allowed = self._allow_cam(cfg, int(limit_kph), str(cam_type), int(sec_pos))
+      if osm_road_name and cam_road and not _road_match(osm_road_name, cam_road):
+        high_speed = osm_limit_kph >= 80.0 or (v_kph is not None and v_kph >= 70.0) or str(road_kind) == "고속국도"
+        if high_speed or lateral_m > 12.0 or str(cam_type).strip() in ("1", "01"):
+          allowed = False
 
       # Check section start/end gate pass within PASS_THRESHOLD_M
       if allowed and dist_m <= PASS_THRESHOLD_M and abs(ang) <= 60.0 and lateral_m <= MAX_LATERAL_M:
