@@ -177,11 +177,17 @@ class KrSpeedCamLookup:
     with self._lock:
       cfg = dict(self._cfg)
     active = False
-    if res is not None and v_ego_kph is not None and cfg.get("enabled", True) and cfg.get("overspeed_alert", True):
-      if not (cfg.get("mute_manual_drive", False) and cruise_enabled is False):
-        raw_kph = float(res.get("raw_limit_kph") or res.get("limit_kph") or 0)
-        margin = float(cfg.get("overspeed_margin_kph", 5))
-        active = (raw_kph > 0) and (v_ego_kph > (raw_kph + margin))
+    oa = bool(cfg.get("overspeed_alert", True))
+    mm = bool(cfg.get("mute_manual_drive", False))
+    mode_ok = (
+      (oa and mm and cruise_enabled is True)
+      or (oa and not mm)
+      or ((not oa) and mm and cruise_enabled is False)
+    )
+    if res is not None and v_ego_kph is not None and cfg.get("enabled", True) and mode_ok:
+      raw_kph = float(res.get("raw_limit_kph") or res.get("limit_kph") or 0)
+      margin = float(cfg.get("overspeed_margin_kph", 5))
+      active = (raw_kph > 0) and (v_ego_kph > (raw_kph + margin))
     self._overspeed_active = active
     now = time.monotonic()
     try:
