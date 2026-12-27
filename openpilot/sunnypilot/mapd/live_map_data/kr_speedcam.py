@@ -39,6 +39,7 @@ DEFAULT_CFG: dict[str, Any] = {
   "overspeed_margin_kph": 5,
   "mute_manual_drive": False,
   "confirm_before_decel": False,
+  "show_hud_target": True,
 }
 
 
