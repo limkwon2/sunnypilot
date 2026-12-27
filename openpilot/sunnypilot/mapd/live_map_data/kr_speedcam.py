@@ -218,7 +218,7 @@ class KrSpeedCamLookup:
     except Exception:
       pass
 
-  def lookup(self, lat: float, lon: float, bearing_deg: float) -> dict[str, Any] | None:
+  def lookup(self, lat: float, lon: float, bearing_deg: float, v_kph: float | None = None, osm_limit_kph: float = 0.0) -> dict[str, Any] | None:
     with self._lock:
       cfg = dict(self._cfg)
     if not cfg.get("enabled", True):
@@ -246,7 +246,8 @@ class KrSpeedCamLookup:
       else:
         self._active_section["traveled_m"] += step_m
         elapsed_s = now_mono - self._active_section["started_mono"]
-        if self._active_section["traveled_m"] > self._active_section["max_m"] or elapsed_s > self._active_section["max_s"]:
+        exited_hw = int(self._active_section["limit_kph"]) >= 90 and 0.0 < osm_limit_kph <= 60.0 and self._active_section["traveled_m"] > 300.0
+        if self._active_section["traveled_m"] > self._active_section["max_m"] or elapsed_s > self._active_section["max_s"] or exited_hw:
           self._active_section = None
 
     dlat = MAX_LOOKAHEAD_M / 111320.0
@@ -297,8 +298,12 @@ class KrSpeedCamLookup:
       if dist_m < MIN_LOOKAHEAD_M or dist_m > MAX_LOOKAHEAD_M:
         continue
       max_ang = 32.0 if dist_m > 120.0 else MAX_BEARING_DIFF_DEG
-      max_lat = max(MAX_LATERAL_M, min(75.0, dist_m * 0.25))
+      max_lat = max(20.0, min(32.0, dist_m * 0.12))
       if abs(ang) > max_ang or lateral_m > max_lat:
+        continue
+      if (osm_limit_kph >= 90.0 or (v_kph is not None and v_kph >= 85.0)) and int(limit_kph) <= 60:
+        continue
+      if v_kph is not None and (v_kph - int(limit_kph)) >= 40.0 and lateral_m > 18.0:
         continue
       if not allowed:
         continue
