@@ -304,7 +304,8 @@ class KrSpeedCamLookup:
       allowed = self._allow_cam(cfg, int(limit_kph), str(cam_type), int(sec_pos))
       if osm_road_name and cam_road and not _road_match(osm_road_name, cam_road):
         high_speed = osm_limit_kph >= 80.0 or (v_kph is not None and v_kph >= 70.0) or str(road_kind) == "고속국도"
-        if high_speed or lateral_m > 12.0 or str(cam_type).strip() in ("1", "01"):
+        grade_sep = any(k in osm_road_name for k in ("고가", "지하차도", "터널"))
+        if high_speed or grade_sep or int(limit_kph) <= 30 or lateral_m > 12.0 or str(cam_type).strip() in ("1", "01"):
           allowed = False
 
       # Check section start/end gate pass within PASS_THRESHOLD_M
@@ -331,7 +332,8 @@ class KrSpeedCamLookup:
       if dist_m < MIN_LOOKAHEAD_M or dist_m > MAX_LOOKAHEAD_M:
         continue
       max_ang = 32.0 if dist_m > 120.0 else MAX_BEARING_DIFF_DEG
-      max_lat = max(20.0, min(32.0, dist_m * 0.12))
+      city_mode = (v_kph is not None and v_kph < 70.0) and osm_limit_kph < 80.0
+      max_lat = max(14.0, min(18.0, dist_m * 0.10)) if city_mode else max(20.0, min(32.0, dist_m * 0.12))
       if abs(ang) > max_ang or lateral_m > max_lat:
         continue
       if (osm_limit_kph >= 90.0 or (v_kph is not None and v_kph >= 85.0)) and int(limit_kph) <= 60:
