@@ -274,7 +274,13 @@ class KrSpeedCamLookup:
       else:
         self._active_section["traveled_m"] += step_m
         elapsed_s = now_mono - self._active_section["started_mono"]
-        exited_hw = int(self._active_section["limit_kph"]) >= 90 and 0.0 < osm_limit_kph <= 60.0 and self._active_section["traveled_m"] > 300.0
+        sec_road = str(self._active_section.get("road_name", ""))
+        off_hw_road = bool(osm_road_name and (not sec_road or not _road_match(osm_road_name, sec_road)))
+        if int(self._active_section["limit_kph"]) >= 90 and 0.0 < osm_limit_kph <= 60.0 and off_hw_road:
+          self._active_section["low_osm_m"] = float(self._active_section.get("low_osm_m", 0.0)) + step_m
+        else:
+          self._active_section["low_osm_m"] = 0.0
+        exited_hw = self._active_section["low_osm_m"] >= 150.0 and self._active_section["traveled_m"] > 300.0
         if self._active_section["traveled_m"] > self._active_section["max_m"] or elapsed_s > self._active_section["max_s"] or exited_hw:
           self._active_section = None
 
@@ -317,16 +323,19 @@ class KrSpeedCamLookup:
               raw_len = raw_len / 1000.0  # handle meter-entered CSV rows (e.g. 18637 -> 18.637 km)
             len_km = min(30.0, raw_len) if raw_len > 0.0 else 2.0
             max_m = max(800.0, len_km * 1150.0)
+            min_exit_m = max(400.0, min(5000.0, len_km * 500.0))
             max_s = max(180.0, max_m / 6.0)
             self._active_section = {
               "limit_kph": int(limit_kph),
               "max_m": max_m,
+              "min_exit_m": min_exit_m,
               "max_s": max_s,
               "started_mono": now_mono,
               "traveled_m": 0.0,
+              "low_osm_m": 0.0,
               "road_name": str(road_name or ""),
             }
-        elif sec_pos == 2 and self._active_section is not None and self._active_section["traveled_m"] > 150.0:
+        elif sec_pos == 2 and self._active_section is not None and self._active_section["traveled_m"] >= self._active_section.get("min_exit_m", 400.0):
           self._active_section = None
 
       if dist_m < MIN_LOOKAHEAD_M or dist_m > MAX_LOOKAHEAD_M:
