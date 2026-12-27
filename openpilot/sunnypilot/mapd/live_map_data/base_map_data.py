@@ -20,7 +20,7 @@ class BaseMapData(ABC):
   def __init__(self):
     self.params = Params()
 
-    self.sm = messaging.SubMaster(['gpsLocationSP', 'carState'])
+    self.sm = messaging.SubMaster(['gpsLocationSP', 'carState', 'carControl'])
     self.pm = messaging.PubMaster(['liveMapDataSP'])
 
     self.localizer_valid = False
@@ -55,15 +55,17 @@ class BaseMapData(ABC):
     gps = self.sm['gpsLocationSP']
     if getattr(self, 'kr_cam', None) is not None:
       try:
-        cam = self.kr_cam.lookup(gps.latitude, gps.longitude, gps.bearingDeg) if gps.gpsOK else None
+        cs = self.sm['carState'] if self.sm.valid.get('carState', False) else None
+        cc = self.sm['carControl'] if self.sm.valid.get('carControl', False) else None
+        v_kph = float(cs.vEgo) * CV.MS_TO_KPH if cs is not None else (float(gps.speed) * CV.MS_TO_KPH if gps.gpsOK else None)
+        osm_lim_kph = float(speed_limit) * CV.MS_TO_KPH if speed_limit > 0 else 0.0
+        cam = self.kr_cam.lookup(gps.latitude, gps.longitude, gps.bearingDeg, v_kph=v_kph, osm_limit_kph=osm_lim_kph) if gps.gpsOK else None
         if cam is not None and (next_speed_limit <= 0 or cam['next_speed_limit_ms'] < next_speed_limit):
           next_speed_limit = cam['next_speed_limit_ms']
           next_speed_limit_distance = cam['next_distance_m']
           if not road_name and cam.get('road_name'):
             road_name = cam['road_name']
-        cs = self.sm['carState'] if self.sm.valid.get('carState', False) else None
-        v_kph = float(cs.vEgo) * CV.MS_TO_KPH if cs is not None else (float(gps.speed) * CV.MS_TO_KPH if gps.gpsOK else None)
-        cruise_on = bool(cs.cruiseState.enabled) if cs is not None else None
+        cruise_on = bool(cc.longActive) if cc is not None else (bool(cs.cruiseState.enabled) if cs is not None else None)
         self.kr_cam.update_overspeed_state(cam, v_kph, cruise_on)
       except Exception:
         pass
