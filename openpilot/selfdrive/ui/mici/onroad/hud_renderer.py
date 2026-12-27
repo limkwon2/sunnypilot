@@ -1,4 +1,6 @@
+import json
 import math
+import os
 import numpy as np
 import raylib_nb as rl
 from dataclasses import dataclass
@@ -22,6 +24,7 @@ KM_TO_MILE = 0.621371
 CRUISE_DISABLED_CHAR = '–'
 
 SET_SPEED_PERSISTENCE = 2.5  # seconds
+KR_SPEEDCAM_CFG_PATH = '/data/sunnypilot-collector/speedcam_config.json'
 WHEEL_SIZE = 52
 WHEEL_WHITE = rl.Color(255, 255, 255, 255)
 WHEEL_GREEN = rl.Color(0, 255, 64, 255)
@@ -123,6 +126,28 @@ class HudRenderer(Widget):
     self._set_speed_alpha = 0.0
     self._personality_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
     self._chestnut_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
+    self._kr_hud_target_enabled: bool = True
+    self._kr_cfg_checked_at: float = 0.0
+    self._kr_cfg_mtime_ns: int = 0
+
+  def _show_kr_hud_target(self) -> bool:
+    """Return whether HA speedcam config allows displaying camera target speed on HUD."""
+    now = rl.get_time()
+    if now - self._kr_cfg_checked_at >= 1.0:
+      self._kr_cfg_checked_at = now
+      try:
+        st = os.stat(KR_SPEEDCAM_CFG_PATH)
+        if st.st_mtime_ns != self._kr_cfg_mtime_ns:
+          self._kr_cfg_mtime_ns = st.st_mtime_ns
+          with open(KR_SPEEDCAM_CFG_PATH, encoding='utf-8') as f:
+            cfg = json.load(f)
+          if isinstance(cfg, dict) and 'show_hud_target' in cfg:
+            self._kr_hud_target_enabled = bool(cfg['show_hud_target'])
+      except OSError:
+        pass
+      except Exception:
+        pass
+    return self._kr_hud_target_enabled
 
   def set_wheel_critical_icon(self, critical: bool):
     """Set the wheel icon to critical or normal state."""
@@ -238,7 +263,7 @@ class HudRenderer(Widget):
   def _draw_set_speed(self, rect: rl.Rectangle) -> None:
     """Draw the MAX speed indicator box."""
     kr_cam_target = None
-    if self.is_cruise_set and ui_state.received_since_started("longitudinalPlanSP"):
+    if self._show_kr_hud_target() and self.is_cruise_set and ui_state.received_since_started("longitudinalPlanSP"):
       lp_sp = ui_state.sm["longitudinalPlanSP"]
       if lp_sp.longitudinalPlanSource == custom.LongitudinalPlanSP.LongitudinalPlanSource.speedLimitAssist:
         vt_ms = float(lp_sp.vTarget)
