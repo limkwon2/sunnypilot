@@ -59,7 +59,7 @@ class BaseMapData(ABC):
         cc = self.sm['carControl'] if self.sm.valid.get('carControl', False) else None
         v_kph = float(cs.vEgo) * CV.MS_TO_KPH if cs is not None else (float(gps.speed) * CV.MS_TO_KPH if gps.gpsOK else None)
         osm_lim_kph = float(speed_limit) * CV.MS_TO_KPH if speed_limit > 0 else 0.0
-        cam = self.kr_cam.lookup(gps.latitude, gps.longitude, gps.bearingDeg, v_kph=v_kph, osm_limit_kph=osm_lim_kph) if gps.gpsOK else None
+        cam = self.kr_cam.lookup(gps.latitude, gps.longitude, gps.bearingDeg, v_kph=v_kph, osm_limit_kph=osm_lim_kph, osm_road_name=road_name) if gps.gpsOK else None
         if cam is not None and (next_speed_limit <= 0 or cam['next_speed_limit_ms'] < next_speed_limit):
           next_speed_limit = cam['next_speed_limit_ms']
           next_speed_limit_distance = cam['next_distance_m']
