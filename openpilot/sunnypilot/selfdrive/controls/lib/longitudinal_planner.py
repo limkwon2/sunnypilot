@@ -124,7 +124,7 @@ class LongitudinalPlannerSP:
         self._kr_cam_confirmed = True
       if confirm_req and not self._kr_cam_confirmed:
         for be in CS.buttonEvents:
-          if be.type in (structs.CarState.ButtonEvent.Type.decelCruise, structs.CarState.ButtonEvent.Type.setCruise):
+          if be.type == structs.CarState.ButtonEvent.Type.decelCruise:
             self._kr_cam_confirmed = True
             break
       if not self._kr_cam_confirmed and kr_target < v_cruise:
