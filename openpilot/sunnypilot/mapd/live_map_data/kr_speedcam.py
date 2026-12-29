@@ -80,6 +80,23 @@ def _signed_angle_diff(target_deg: float, ego_deg: float) -> float:
   return (target_deg - ego_deg + 540.0) % 360.0 - 180.0
 
 
+def _point_to_seg_dist_m(
+  plat: float, plon: float, lat1: float, lon1: float, lat2: float, lon2: float
+) -> float:
+  cos_lat = max(0.2, math.cos(math.radians(plat)))
+  m_lat = 111320.0
+  m_lon = 111320.0 * cos_lat
+  px = (plon - lon1) * m_lon
+  py = (plat - lat1) * m_lat
+  vx = (lon2 - lon1) * m_lon
+  vy = (lat2 - lat1) * m_lat
+  v2 = vx * vx + vy * vy
+  if v2 < 1e-6:
+    return math.hypot(px, py)
+  t = max(0.0, min(1.0, (px * vx + py * vy) / v2))
+  return math.hypot(px - t * vx, py - t * vy)
+
+
 def _norm_road(name: str) -> str:
   s = re.sub(r"\([^)]*\)", "", str(name or ""))
   return re.sub(r"[\s\-_·]+", "", s).strip().lower()
@@ -481,12 +498,15 @@ class KrSpeedCamLookup:
     now_s: float,
   ) -> dict[str, Any] | None:
     step_m = 0.0
+    prev_pos: tuple[float, float] | None = None
     if self._last_pos is not None:
       step_m, _ = _haversine_bearing(self._last_pos[0], self._last_pos[1], lat, lon)
       if step_m > 250.0:
         step_m = 0.0
         self._heading_hist.clear()
         self._last_dist_by_cam.clear()
+      elif step_m > 0.0:
+        prev_pos = self._last_pos
     self._last_pos = (lat, lon)
     self._update_heading_history(lat, lon, bearing_deg, now_s)
     heading_stable, _ = self._observed_heading_stability()
@@ -595,42 +615,47 @@ class KrSpeedCamLookup:
           if (not relax_hw_match) and (high_speed or grade_sep or limit_kph <= 30 or is_fixed or far_city_mismatch):
             allowed = False
 
-      # 3) Section enforcement entry/exit (lossless many-to-one pair IDs)
-      if allowed and dist_m <= PASS_THRESHOLD_M and abs(ang) <= 60.0 and lateral_m <= MAX_LATERAL_M:
-        if sec_pos == 1 and cfg.get("section_speed", True):
-          raw_len = float(sec_len_km_raw or 0.0)
-          if raw_len > 100.0:
-            raw_len /= 1000.0
-          len_source = "db" if raw_len > 0.0 else "fallback_2km"
-          can_enter = (
-            self._active_section is None
-            or (
-              self._active_section["traveled_m"] >= 200.0
-              and not (self._active_section.get("len_source") == "db" and len_source == "fallback_2km")
-            )
+      # 3) Section enforcement entry/exit (lossless many-to-one pair IDs + 1Hz-safe end-gate pass)
+      if allowed and sec_pos == 1 and cfg.get("section_speed", True) and dist_m <= PASS_THRESHOLD_M and abs(ang) <= 60.0 and lateral_m <= MAX_LATERAL_M:
+        raw_len = float(sec_len_km_raw or 0.0)
+        if raw_len > 100.0:
+          raw_len /= 1000.0
+        len_source = "db" if raw_len > 0.0 else "fallback_2km"
+        can_enter = (
+          self._active_section is None
+          or (
+            self._active_section["traveled_m"] >= 200.0
+            and not (self._active_section.get("len_source") == "db" and len_source == "fallback_2km")
           )
-          if can_enter:
-            len_km = min(30.0, raw_len) if raw_len > 0.0 else 2.0
-            max_m = max(800.0, len_km * 1150.0)
-            min_exit_m = max(600.0, min(6000.0, len_km * 600.0))
-            max_s = max(180.0, max_m / 6.0)
-            self._active_section = {
-              "id": cid,
-              "pair_ids": set(cam_pair_ids) if cam_pair_ids else None,
-              "limit_kph": limit_kph,
-              "max_m": max_m,
-              "min_exit_m": min_exit_m,
-              "max_s": max_s,
-              "len_source": len_source,
-              "started_mono": now_s,
-              "traveled_m": 0.0,
-              "low_osm_m": 0.0,
-              "road_name": cam_road,
-              "osm_name_pre": osm_name_pre_s,
-              "road_no": road_no_s,
-              "route_no_tokens": route_no_tokens,
-            }
-        elif sec_pos == 2 and self._active_section is not None:
+        )
+        if can_enter:
+          len_km = min(30.0, raw_len) if raw_len > 0.0 else 2.0
+          max_m = max(800.0, len_km * 1080.0)
+          min_exit_m = max(600.0, min(6000.0, len_km * 600.0))
+          max_s = max(180.0, max_m / 6.0)
+          self._active_section = {
+            "id": cid,
+            "pair_ids": set(cam_pair_ids) if cam_pair_ids else None,
+            "limit_kph": limit_kph,
+            "max_m": max_m,
+            "min_exit_m": min_exit_m,
+            "max_s": max_s,
+            "len_source": len_source,
+            "started_mono": now_s,
+            "traveled_m": 0.0,
+            "low_osm_m": 0.0,
+            "road_name": cam_road,
+            "osm_name_pre": osm_name_pre_s,
+            "road_no": road_no_s,
+            "route_no_tokens": route_no_tokens,
+          }
+      elif allowed and sec_pos == 2 and self._active_section is not None:
+        end_passed = (
+          (dist_m <= 65.0 and abs(ang) <= 60.0 and lateral_m <= MAX_LATERAL_M)
+          or (dist_m <= 45.0 and abs(ang) <= 135.0 and lateral_m <= MAX_LATERAL_M)
+          or (prev_pos is not None and _point_to_seg_dist_m(float(clat), float(clon), prev_pos[0], prev_pos[1], lat, lon) <= MAX_LATERAL_M)
+        )
+        if end_passed:
           a_pids = self._active_section.get("pair_ids")
           pair_confirmed = bool(a_pids and cam_pair_ids and (a_pids & cam_pair_ids))
           pair_ok = pair_confirmed or (not a_pids) or (not cam_pair_ids)
