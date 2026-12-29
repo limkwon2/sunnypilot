@@ -1,4 +1,4 @@
-"""Offline Korean national speed-camera lookup with section-enforcement & HA config sync."""
+"""Offline Korean national speed-camera lookup (v3 OSM pre-map-matched with automatic v1 fallback)."""
 from __future__ import annotations
 
 import json
@@ -13,8 +13,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from openpilot.common.constants import CV
+try:
+  from openpilot.common.constants import CV
+  KPH_TO_MS = float(CV.KPH_TO_MS)
+except Exception:
+  KPH_TO_MS = 1.0 / 3.6
 
+DB_V2_PATH = Path("/data/sunnypilot-collector/kr_speedcams_v2.sqlite3")
 DB_PATH = Path("/data/sunnypilot-collector/kr_speedcams.sqlite3")
 COLLECTOR_CFG_PATH = Path("/data/sunnypilot-collector/config.json")
 LOCAL_CFG_PATH = Path("/data/sunnypilot-collector/speedcam_config.json")
@@ -27,6 +32,18 @@ PASS_THRESHOLD_M = 50.0
 MAX_BEARING_DIFF_DEG = 28.0
 MAX_LATERAL_M = 25.0
 EARTH_R_M = 6371000.0
+
+EXPRESSWAY_ALIAS_GROUPS = (
+  ("수도권제1순환", "서울외곽순환"),
+  ("당진영덕", "서산영덕", "청주상주", "영덕당진", "영덕서산"),
+  ("인천공항", "인천국제공항"),
+  ("제2중부", "중부제2"),
+  ("천안논산", "논산천안"),
+)
+
+_RE_ROUTE_NO_1 = re.compile(r"(?:국도|지방도|고속국도)?\s*(\d{1,4})\s*(?:번|호선)")
+_RE_ROUTE_NO_2 = re.compile(r"(?:국도|지방도|고속국도)\s*(\d{1,4})")
+_RE_DIGITS = re.compile(r"\d{1,4}")
 
 DEFAULT_CFG: dict[str, Any] = {
   "enabled": True,
@@ -68,6 +85,44 @@ def _norm_road(name: str) -> str:
   return re.sub(r"[\s\-_·]+", "", s).strip().lower()
 
 
+def _canonical_expressway_stem(raw: str) -> str:
+  s = _norm_road(raw)
+  for suf in ("고속국도", "고속도로", "선"):
+    if s.endswith(suf) and len(s) > len(suf) + 1:
+      s = s[: -len(suf)]
+      break
+  return s
+
+
+def _is_expressway_name(raw: str) -> bool:
+  s = _norm_road(raw)
+  return ("고속도로" in s) or ("고속국도" in s) or s.endswith("선")
+
+
+def _expressway_alias_set(raw: str) -> set[str]:
+  out: set[str] = set()
+  stem = _canonical_expressway_stem(raw)
+  if not stem:
+    return out
+  out.add(stem)
+  if _is_expressway_name(raw) and len(stem) == 4:
+    out.add(stem[2:4] + stem[0:2])
+  for grp in EXPRESSWAY_ALIAS_GROUPS:
+    if any(stem == g or g in stem or stem in g for g in grp):
+      out.update(grp)
+  return out
+
+
+def _extract_route_nos(text: str) -> list[str]:
+  s = str(text or "")
+  nums: set[str] = set()
+  for m in _RE_ROUTE_NO_1.findall(s):
+    nums.add(str(int(m)))
+  for m in _RE_ROUTE_NO_2.findall(s):
+    nums.add(str(int(m)))
+  return list(nums)
+
+
 def _road_match(osm_road: str, cam_road: str) -> bool:
   a = _norm_road(osm_road)
   b = _norm_road(cam_road)
@@ -83,24 +138,87 @@ def _road_match(osm_road: str, cam_road: str) -> bool:
   return bool(a and b and (a == b or a in b or b in a))
 
 
+def _road_match_p2(
+  osm_road: str,
+  cam_road: str,
+  osm_name_pre: str = "",
+  road_no: str = "",
+  route_no_tokens: list[str] | tuple[str, ...] | None = None,
+) -> tuple[bool, str]:
+  a = _norm_road(osm_road)
+  if not a:
+    return True, "empty_fallback"
+  candidates = [x for x in (cam_road, osm_name_pre) if _norm_road(x)]
+  if not candidates:
+    return True, "empty_fallback"
+
+  a_stem = _canonical_expressway_stem(osm_road)
+  aa = _expressway_alias_set(osm_road)
+  for cand in candidates:
+    b = _norm_road(cand)
+    if a == b or a in b or b in a:
+      return True, "direct"
+    b_stem = _canonical_expressway_stem(cand)
+    if a_stem and b_stem and (a_stem == b_stem or a_stem in b_stem or b_stem in a_stem):
+      return True, "stem"
+    ba = _expressway_alias_set(cand)
+    if aa and ba and (aa & ba):
+      return True, "expressway_alias"
+
+  osm_nos = _extract_route_nos(osm_road)
+  if osm_nos:
+    cam_no_set: set[str] = set(str(x) for x in (route_no_tokens or ()))
+    cam_no_set.update(_extract_route_nos(cam_road))
+    for n in _RE_DIGITS.findall(str(road_no or "")):
+      cam_no_set.add(str(int(n)))
+    if any(n in cam_no_set for n in osm_nos):
+      return True, "route_no_alias"
+
+  return False, "mismatch"
+
+
 class KrSpeedCamLookup:
-  def __init__(self, db_path: Path = DB_PATH) -> None:
-    self._db_path = db_path
+  def __init__(
+    self,
+    db_path: Path = DB_PATH,
+    v2_db_path: Path = DB_V2_PATH,
+    start_cfg_sync: bool = True,
+  ) -> None:
+    self._db_path = Path(db_path)
+    self._v2_db_path = Path(v2_db_path)
     self._conn: sqlite3.Connection | None = None
+    self._schema_mode: str = "none"  # "v3" | "v1" | "none"
+    self._pair_ids_by_cam: dict[int, set[int]] = {}
+    self._route_no_tokens_by_cam: dict[int, list[str]] = {}
+
     self._lock = threading.Lock()
     self._cfg: dict[str, Any] = dict(DEFAULT_CFG)
-    self._load_local_cfg()
     self._active_section: dict[str, Any] | None = None
     self._held_cam: dict[str, Any] | None = None
     self._last_pos: tuple[float, float] | None = None
+    self._heading_hist: list[tuple[float, float, float, float]] = []
+    self._last_dist_by_cam: dict[int, float] = {}
     self._overspeed_active = False
     self._last_shm_ts = 0.0
     self._last_target_shm_ts = 0.0
     self._last_synced_rev = 0
     self._load_local_cfg()
 
-    t = threading.Thread(target=self._cfg_sync_loop, name="kr_speedcam_cfg_sync", daemon=True)
-    t.start()
+    if start_cfg_sync:
+      t = threading.Thread(target=self._cfg_sync_loop, name="kr_speedcam_cfg_sync", daemon=True)
+      t.start()
+
+  @property
+  def engine_mode(self) -> str:
+    self._get_conn()
+    return self._schema_mode
+
+  def reset(self) -> None:
+    self._active_section = None
+    self._held_cam = None
+    self._last_pos = None
+    self._heading_hist.clear()
+    self._last_dist_by_cam.clear()
 
   def _load_local_cfg(self) -> None:
     try:
@@ -167,17 +285,77 @@ class KrSpeedCamLookup:
         pass
       time.sleep(3.0)
 
+  def _try_open_v2(self) -> sqlite3.Connection | None:
+    if not self._v2_db_path.exists():
+      return None
+    conn: sqlite3.Connection | None = None
+    try:
+      conn = sqlite3.connect(f"file:{self._v2_db_path}?mode=ro", uri=True, check_same_thread=False)
+      tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+      required = {"cams_raw", "cam_road_candidates", "cam_road_aliases", "section_pairs"}
+      if not required.issubset(tables):
+        conn.close()
+        return None
+      # Preload lossless many-to-one section pairs and route_no tokens into memory
+      pair_map: dict[int, set[int]] = {}
+      for pid, scid, ecid in conn.execute("SELECT pair_id, start_cam_id, end_cam_id FROM section_pairs").fetchall():
+        if pid is None:
+          continue
+        ipid = int(pid)
+        if scid is not None:
+          pair_map.setdefault(int(scid), set()).add(ipid)
+        if ecid is not None:
+          pair_map.setdefault(int(ecid), set()).add(ipid)
+      rn_map: dict[int, list[str]] = {}
+      for cid, norm_a in conn.execute("SELECT cam_id, norm_alias FROM cam_road_aliases WHERE kind = 'route_no'").fetchall():
+        s = str(norm_a or "")
+        if s.startswith("no:"):
+          rn_map.setdefault(int(cid), []).append(s[3:])
+      self._pair_ids_by_cam = pair_map
+      self._route_no_tokens_by_cam = rn_map
+      self._schema_mode = "v3"
+      return conn
+    except Exception:
+      if conn is not None:
+        try:
+          conn.close()
+        except Exception:
+          pass
+      return None
+
+  def _try_open_v1(self) -> sqlite3.Connection | None:
+    if not self._db_path.exists():
+      return None
+    conn: sqlite3.Connection | None = None
+    try:
+      conn = sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True, check_same_thread=False)
+      row = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='cams'").fetchone()
+      if row is None:
+        conn.close()
+        return None
+      self._schema_mode = "v1"
+      return conn
+    except Exception:
+      if conn is not None:
+        try:
+          conn.close()
+        except Exception:
+          pass
+      return None
+
   def _get_conn(self) -> sqlite3.Connection | None:
     if self._conn is not None:
       return self._conn
-    if not self._db_path.exists():
-      return None
-    try:
-      self._conn = sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True, check_same_thread=False)
+    conn = self._try_open_v2()
+    if conn is not None:
+      self._conn = conn
       return self._conn
-    except Exception:
-      self._conn = None
-      return None
+    conn = self._try_open_v1()
+    if conn is not None:
+      self._conn = conn
+      return self._conn
+    self._schema_mode = "none"
+    return None
 
   @staticmethod
   def _allow_cam(cfg: dict[str, Any], limit_kph: int, cam_type: str, sec_pos: int) -> bool:
@@ -193,6 +371,24 @@ class KrSpeedCamLookup:
     if sec_pos > 0:
       return True
     return bool(cfg.get("other_cam", True))
+
+  def _update_heading_history(self, lat: float, lon: float, brg_deg: float, now_s: float) -> None:
+    self._heading_hist.append((lat, lon, brg_deg, now_s))
+    if len(self._heading_hist) > 12:
+      self._heading_hist = self._heading_hist[-12:]
+    if len(self._heading_hist) >= 2:
+      t0 = self._heading_hist[0][3]
+      if (now_s - t0) > 6.0 or now_s < t0:
+        self._heading_hist = [(lat, lon, brg_deg, now_s)]
+
+  def _observed_heading_stability(self) -> tuple[bool, float]:
+    if len(self._heading_hist) < 3:
+      return True, 0.0
+    first = self._heading_hist[0]
+    last = self._heading_hist[-1]
+    dt = max(0.2, last[3] - first[3])
+    turn_rate = abs(_signed_angle_diff(last[2], first[2])) / dt
+    return (turn_rate < 12.0), turn_rate
 
   def update_overspeed_state(self, res: dict[str, Any] | None, v_ego_kph: float | None, cruise_enabled: bool | None) -> None:
     with self._lock:
@@ -227,7 +423,7 @@ class KrSpeedCamLookup:
       target_ms = float(res.get("next_speed_limit_ms") or 0.0) if (res is not None and cfg.get("enabled", True)) else 0.0
       if target_ms > 0.0:
         if (now - self._last_target_shm_ts) >= 0.25 or not TARGET_SHM_PATH.exists():
-          sig = f"{res.get('cam_type')}:{res.get('raw_limit_kph')}:{res.get('section_pos')}:{res.get('road_name')}"
+          sig = f"{res.get('id', '')}:{res.get('cam_type')}:{res.get('raw_limit_kph')}:{res.get('section_pos')}:{res.get('road_name')}"
           TARGET_SHM_PATH.write_text(
             json.dumps({
               "target_ms": target_ms,
@@ -246,7 +442,16 @@ class KrSpeedCamLookup:
     except Exception:
       pass
 
-  def lookup(self, lat: float, lon: float, bearing_deg: float, v_kph: float | None = None, osm_limit_kph: float = 0.0, osm_road_name: str = "") -> dict[str, Any] | None:
+  def lookup(
+    self,
+    lat: float,
+    lon: float,
+    bearing_deg: float,
+    v_kph: float | None = None,
+    osm_limit_kph: float = 0.0,
+    osm_road_name: str = "",
+    now_mono: float | None = None,
+  ) -> dict[str, Any] | None:
     with self._lock:
       cfg = dict(self._cfg)
     if not cfg.get("enabled", True):
@@ -258,9 +463,280 @@ class KrSpeedCamLookup:
     if conn is None or not (32.0 <= lat <= 39.5 and 124.0 <= lon <= 132.0):
       return None
 
-    now_mono = time.monotonic()
+    now_s = time.monotonic() if now_mono is None else float(now_mono)
+    if self._schema_mode == "v3":
+      return self._lookup_v3(conn, cfg, lat, lon, bearing_deg, v_kph, osm_limit_kph, osm_road_name, now_s)
+    return self._lookup_v1(conn, cfg, lat, lon, bearing_deg, v_kph, osm_limit_kph, osm_road_name, now_s)
 
-    # Update traveled distance if inside an active section enforcement zone
+  def _lookup_v3(
+    self,
+    conn: sqlite3.Connection,
+    cfg: dict[str, Any],
+    lat: float,
+    lon: float,
+    bearing_deg: float,
+    v_kph: float | None,
+    osm_limit_kph: float,
+    osm_road_name: str,
+    now_s: float,
+  ) -> dict[str, Any] | None:
+    step_m = 0.0
+    if self._last_pos is not None:
+      step_m, _ = _haversine_bearing(self._last_pos[0], self._last_pos[1], lat, lon)
+      if step_m > 250.0:
+        step_m = 0.0
+        self._heading_hist.clear()
+        self._last_dist_by_cam.clear()
+    self._last_pos = (lat, lon)
+    self._update_heading_history(lat, lon, bearing_deg, now_s)
+    heading_stable, _ = self._observed_heading_stability()
+
+    if self._active_section is not None:
+      if not cfg.get("section_speed", True):
+        self._active_section = None
+      else:
+        self._active_section["traveled_m"] += step_m
+        elapsed_s = now_s - self._active_section["started_mono"]
+        sec_road = str(self._active_section.get("road_name", ""))
+        match_sec_ok, _ = _road_match_p2(
+          osm_road_name,
+          sec_road,
+          str(self._active_section.get("osm_name_pre", "")),
+          str(self._active_section.get("road_no", "")),
+          self._active_section.get("route_no_tokens"),
+        )
+        off_hw_road = bool(osm_road_name and sec_road and not match_sec_ok)
+        if int(self._active_section["limit_kph"]) >= 90 and 0.0 < osm_limit_kph <= 60.0 and off_hw_road:
+          self._active_section["low_osm_m"] = float(self._active_section.get("low_osm_m", 0.0)) + step_m
+        else:
+          self._active_section["low_osm_m"] = 0.0
+        exited_hw = self._active_section["low_osm_m"] >= 220.0 and self._active_section["traveled_m"] > 400.0
+        if (
+          self._active_section["traveled_m"] > self._active_section["max_m"]
+          or elapsed_s > self._active_section["max_s"]
+          or exited_hw
+        ):
+          self._active_section = None
+
+    dlat = MAX_LOOKAHEAD_M / 111320.0
+    dlon = MAX_LOOKAHEAD_M / (111320.0 * max(0.2, math.cos(math.radians(lat))))
+
+    try:
+      rows = conn.execute(
+        "SELECT c.id, c.lat, c.lon, c.limit_kph, c.cam_type, c.section_pos, c.section_len_km, "
+        "COALESCE(c.route_name, ''), COALESCE(c.road_kind, ''), COALESCE(c.road_no, ''), "
+        "COALESCE(r.match_status, 'unmatched'), r.cam_bearing, COALESCE(r.is_oneway, 0), "
+        "COALESCE(r.osm_name, ''), COALESCE(r.confidence, 0.0) "
+        "FROM cams_raw c "
+        "LEFT JOIN cam_road_candidates r ON r.cam_id = c.id "
+        "WHERE c.lat BETWEEN ? AND ? AND c.lon BETWEEN ? AND ? "
+        "ORDER BY c.id",
+        (lat - dlat, lat + dlat, lon - dlon, lon + dlon),
+      ).fetchall()
+    except Exception:
+      return None
+
+    offset_kph = int(cfg.get("offset_kph", 0))
+    best: dict[str, Any] | None = None
+    best_coord: tuple[float, float] | None = None
+    best_score = 1e9
+    next_dist_map: dict[int, float] = {}
+
+    for (
+      cid_raw, clat, clon, limit_kph_raw, cam_type_raw, sec_pos_raw, sec_len_km_raw,
+      route_name, road_kind, road_no, match_status, cam_bearing_raw, is_oneway_raw,
+      osm_name_pre, match_conf_raw,
+    ) in rows:
+      cid = int(cid_raw)
+      limit_kph = int(limit_kph_raw or 0)
+      cam_type = str(cam_type_raw or "")
+      sec_pos = int(sec_pos_raw or 0)
+      cam_road = str(route_name or "")
+      road_kind_s = str(road_kind or "")
+      road_no_s = str(road_no or "")
+      osm_name_pre_s = str(osm_name_pre or "")
+      match_status_s = str(match_status or "unmatched")
+      is_oneway = int(is_oneway_raw or 0)
+      cam_bearing = float(cam_bearing_raw) if cam_bearing_raw is not None else None
+      match_conf = float(match_conf_raw or 0.0)
+      route_no_tokens = self._route_no_tokens_by_cam.get(cid)
+      cam_pair_ids = self._pair_ids_by_cam.get(cid)
+
+      dist_m, cam_brg = _haversine_bearing(lat, lon, float(clat), float(clon))
+      ang = _signed_angle_diff(cam_brg, bearing_deg)
+      lateral_m = abs(dist_m * math.sin(math.radians(ang)))
+      signed_lat_m = dist_m * math.sin(math.radians(ang))
+      next_dist_map[cid] = dist_m
+
+      allowed = self._allow_cam(cfg, limit_kph, cam_type, sec_pos)
+      is_pre_matched_oneway = (match_status_s == "matched" and is_oneway == 1 and cam_bearing is not None)
+
+      # 1) Strict OSM one-way travel-direction check
+      if allowed and is_pre_matched_oneway and cam_bearing is not None:
+        if abs(_signed_angle_diff(cam_bearing, bearing_deg)) > 65.0:
+          allowed = False
+
+      # 2) Road name / alias check (relaxed for high-confidence one-way highway matches)
+      if allowed and osm_road_name and (cam_road or osm_name_pre_s):
+        rm_ok, _ = _road_match_p2(osm_road_name, cam_road, osm_name_pre_s, road_no_s, route_no_tokens)
+        if not rm_ok:
+          high_speed = osm_limit_kph >= 80.0 or (v_kph is not None and v_kph >= 70.0) or road_kind_s == "고속국도"
+          grade_sep = any(k in osm_road_name for k in ("고가", "지하차도", "터널"))
+          is_fixed = cam_type.strip() in ("1", "01")
+          far_city_mismatch = (not high_speed) and (dist_m > 150.0 or lateral_m > 10.0)
+          relax_hw_match = (
+            is_pre_matched_oneway
+            and high_speed
+            and (not grade_sep)
+            and match_conf >= 0.75
+            and limit_kph >= 80
+            and lateral_m <= 20.0
+          )
+          if (not relax_hw_match) and (high_speed or grade_sep or limit_kph <= 30 or is_fixed or far_city_mismatch):
+            allowed = False
+
+      # 3) Section enforcement entry/exit (lossless many-to-one pair IDs)
+      if allowed and dist_m <= PASS_THRESHOLD_M and abs(ang) <= 60.0 and lateral_m <= MAX_LATERAL_M:
+        if sec_pos == 1 and cfg.get("section_speed", True):
+          raw_len = float(sec_len_km_raw or 0.0)
+          if raw_len > 100.0:
+            raw_len /= 1000.0
+          len_source = "db" if raw_len > 0.0 else "fallback_2km"
+          can_enter = (
+            self._active_section is None
+            or (
+              self._active_section["traveled_m"] >= 200.0
+              and not (self._active_section.get("len_source") == "db" and len_source == "fallback_2km")
+            )
+          )
+          if can_enter:
+            len_km = min(30.0, raw_len) if raw_len > 0.0 else 2.0
+            max_m = max(800.0, len_km * 1150.0)
+            min_exit_m = max(600.0, min(6000.0, len_km * 600.0))
+            max_s = max(180.0, max_m / 6.0)
+            self._active_section = {
+              "id": cid,
+              "pair_ids": set(cam_pair_ids) if cam_pair_ids else None,
+              "limit_kph": limit_kph,
+              "max_m": max_m,
+              "min_exit_m": min_exit_m,
+              "max_s": max_s,
+              "len_source": len_source,
+              "started_mono": now_s,
+              "traveled_m": 0.0,
+              "low_osm_m": 0.0,
+              "road_name": cam_road,
+              "osm_name_pre": osm_name_pre_s,
+              "road_no": road_no_s,
+              "route_no_tokens": route_no_tokens,
+            }
+        elif sec_pos == 2 and self._active_section is not None:
+          a_pids = self._active_section.get("pair_ids")
+          pair_confirmed = bool(a_pids and cam_pair_ids and (a_pids & cam_pair_ids))
+          pair_ok = pair_confirmed or (not a_pids) or (not cam_pair_ids)
+          sec_road = str(self._active_section.get("road_name", ""))
+          road_ok = (not sec_road) or (not cam_road) or _road_match_p2(
+            sec_road, cam_road, osm_name_pre_s, road_no_s, route_no_tokens
+          )[0]
+          if pair_ok and road_ok and self._active_section["traveled_m"] >= float(self._active_section.get("min_exit_m", 600.0)):
+            self._active_section = None
+
+      if dist_m < MIN_LOOKAHEAD_M or dist_m > MAX_LOOKAHEAD_M:
+        continue
+      max_ang = 30.0 if dist_m > 120.0 else MAX_BEARING_DIFF_DEG
+      city_mode = (v_kph is not None and v_kph < 70.0) and osm_limit_kph < 80.0
+      max_lat = max(12.0, min(16.0, dist_m * 0.09)) if city_mode else max(18.0, min(28.0, dist_m * 0.11))
+      if abs(ang) > max_ang or lateral_m > max_lat:
+        continue
+      if (osm_limit_kph >= 90.0 or (v_kph is not None and v_kph >= 85.0)) and limit_kph <= 60:
+        continue
+      if v_kph is not None and (v_kph - limit_kph) >= 40.0 and lateral_m > 16.0:
+        continue
+
+      # Fallback opposite-side heuristic ONLY when NOT pre-matched by OSM
+      if allowed and (not is_pre_matched_oneway) and heading_stable and (not city_mode):
+        is_hw_context = osm_limit_kph >= 90.0 or road_kind_s == "고속국도"
+        if is_hw_context and sec_pos == 0 and signed_lat_m < -9.5 and abs(ang) > 4.0:
+          allowed = False
+
+      if not allowed:
+        continue
+
+      prev_d = self._last_dist_by_cam.get(cid)
+      receding_penalty = 25.0 if (prev_d is not None and dist_m < 180.0 and (dist_m - prev_d) > 2.5) else 0.0
+      right_penalty = 0.0 if ang >= -2.5 else (8.0 + min(18.0, abs(signed_lat_m) * 1.1))
+      conf_bonus = (-4.0 * match_conf) if is_pre_matched_oneway else 0.0
+      score = dist_m + lateral_m * 1.8 + right_penalty + receding_penalty + conf_bonus
+
+      if score < best_score:
+        best_score = score
+        eff_kph = max(20, limit_kph + offset_kph)
+        best_coord = (float(clat), float(clon))
+        best = {
+          "id": cid,
+          "next_speed_limit_ms": float(eff_kph) * KPH_TO_MS,
+          "next_distance_m": round(dist_m, 1),
+          "limit_kph": eff_kph,
+          "raw_limit_kph": limit_kph,
+          "cam_type": cam_type,
+          "section_pos": sec_pos,
+          "road_name": cam_road,
+        }
+
+    self._last_dist_by_cam = next_dist_map
+
+    # Short hysteresis hold (<= 2.0s) & keep active inside <15m until actually passed (|ang| > 95 deg)
+    if best is not None and best_coord is not None:
+      self._held_cam = {
+        "cam": dict(best),
+        "lat": best_coord[0],
+        "lon": best_coord[1],
+        "seen_mono": now_s,
+      }
+    elif self._held_cam is not None:
+      hc = self._held_cam
+      d_now, brg_now = _haversine_bearing(lat, lon, hc["lat"], hc["lon"])
+      ang_now = _signed_angle_diff(brg_now, bearing_deg)
+      if (now_s - hc["seen_mono"]) <= 2.0 and d_now <= (MAX_LOOKAHEAD_M + 20.0) and abs(ang_now) <= 95.0:
+        best = dict(hc["cam"])
+        best["next_distance_m"] = round(d_now, 1)
+      else:
+        self._held_cam = None
+
+    # If inside an active section-enforcement zone, maintain section speed limit
+    if self._active_section is not None:
+      raw_sec_kph = int(self._active_section["limit_kph"])
+      sec_kph = max(20, raw_sec_kph + offset_kph)
+      sec_ms = float(sec_kph) * KPH_TO_MS
+      if best is not None and best["next_speed_limit_ms"] < sec_ms:
+        return best
+      end_dist = best["next_distance_m"] if (best is not None and best.get("section_pos") == 2) else 200.0
+      return {
+        "id": int(self._active_section["id"]),
+        "next_speed_limit_ms": sec_ms,
+        "next_distance_m": end_dist,
+        "limit_kph": sec_kph,
+        "raw_limit_kph": raw_sec_kph,
+        "cam_type": "section",
+        "section_pos": 1,
+        "road_name": self._active_section.get("road_name", ""),
+      }
+
+    return best
+
+  def _lookup_v1(
+    self,
+    conn: sqlite3.Connection,
+    cfg: dict[str, Any],
+    lat: float,
+    lon: float,
+    bearing_deg: float,
+    v_kph: float | None,
+    osm_limit_kph: float,
+    osm_road_name: str,
+    now_mono: float,
+  ) -> dict[str, Any] | None:
+    # Legacy v1 lookup (automatic fallback when kr_speedcams_v2.sqlite3 is absent)
     step_m = 0.0
     if self._last_pos is not None:
       step_m, _ = _haversine_bearing(self._last_pos[0], self._last_pos[1], lat, lon)
@@ -289,7 +765,7 @@ class KrSpeedCamLookup:
 
     try:
       rows = conn.execute(
-        "SELECT lat, lon, limit_kph, cam_type, section_pos, section_len_km, road_name, COALESCE(route_name, ''), COALESCE(road_kind, '') FROM cams "
+        "SELECT id, lat, lon, limit_kph, cam_type, section_pos, section_len_km, road_name, COALESCE(route_name, ''), COALESCE(road_kind, '') FROM cams "
         "WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?",
         (lat - dlat, lat + dlat, lon - dlon, lon + dlon),
       ).fetchall()
@@ -301,7 +777,7 @@ class KrSpeedCamLookup:
     best_coord: tuple[float, float] | None = None
     best_score = 1e9
 
-    for clat, clon, limit_kph, cam_type, sec_pos, sec_len_km, road_name, route_name, road_kind in rows:
+    for cid, clat, clon, limit_kph, cam_type, sec_pos, sec_len_km, road_name, route_name, road_kind in rows:
       cam_road = str(route_name or road_name or "")
       dist_m, cam_brg = _haversine_bearing(lat, lon, clat, clon)
       ang = _signed_angle_diff(cam_brg, bearing_deg)
@@ -314,18 +790,18 @@ class KrSpeedCamLookup:
         if high_speed or grade_sep or int(limit_kph) <= 30 or lateral_m > 12.0 or str(cam_type).strip() in ("1", "01"):
           allowed = False
 
-      # Check section start/end gate pass within PASS_THRESHOLD_M
       if allowed and dist_m <= PASS_THRESHOLD_M and abs(ang) <= 60.0 and lateral_m <= MAX_LATERAL_M:
         if sec_pos == 1 and cfg.get("section_speed", True):
           if self._active_section is None or self._active_section["traveled_m"] >= 150.0:
             raw_len = float(sec_len_km or 0.0)
             if raw_len > 100.0:
-              raw_len = raw_len / 1000.0  # handle meter-entered CSV rows (e.g. 18637 -> 18.637 km)
+              raw_len = raw_len / 1000.0
             len_km = min(30.0, raw_len) if raw_len > 0.0 else 2.0
             max_m = max(800.0, len_km * 1150.0)
             min_exit_m = max(400.0, min(5000.0, len_km * 500.0))
             max_s = max(180.0, max_m / 6.0)
             self._active_section = {
+              "id": int(cid),
               "limit_kph": int(limit_kph),
               "max_m": max_m,
               "min_exit_m": min_exit_m,
@@ -359,7 +835,8 @@ class KrSpeedCamLookup:
         eff_kph = max(20, int(limit_kph) + offset_kph)
         best_coord = (float(clat), float(clon))
         best = {
-          "next_speed_limit_ms": float(eff_kph) * CV.KPH_TO_MS,
+          "id": int(cid),
+          "next_speed_limit_ms": float(eff_kph) * KPH_TO_MS,
           "next_distance_m": round(dist_m, 1),
           "limit_kph": eff_kph,
           "raw_limit_kph": int(limit_kph),
@@ -368,7 +845,6 @@ class KrSpeedCamLookup:
           "road_name": str(road_name or ""),
         }
 
-    # Short hysteresis hold (<= 2.0s) & keep active inside <15m until actually passed (|ang| > 95 deg)
     if best is not None and best_coord is not None:
       self._held_cam = {
         "cam": dict(best),
@@ -386,15 +862,15 @@ class KrSpeedCamLookup:
       else:
         self._held_cam = None
 
-    # If inside an active section-enforcement zone, maintain section speed limit
     if self._active_section is not None:
       raw_sec_kph = int(self._active_section["limit_kph"])
       sec_kph = max(20, raw_sec_kph + offset_kph)
-      sec_ms = float(sec_kph) * CV.KPH_TO_MS
+      sec_ms = float(sec_kph) * KPH_TO_MS
       if best is not None and best["next_speed_limit_ms"] < sec_ms:
         return best
       end_dist = best["next_distance_m"] if (best is not None and best.get("section_pos") == 2) else 200.0
       return {
+        "id": int(self._active_section.get("id", 0)),
         "next_speed_limit_ms": sec_ms,
         "next_distance_m": end_dist,
         "limit_kph": sec_kph,
