@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import time
 import numpy as np
 import raylib_nb as rl
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ CRUISE_DISABLED_CHAR = '–'
 
 SET_SPEED_PERSISTENCE = 2.5  # seconds
 KR_SPEEDCAM_CFG_PATH = '/data/sunnypilot-collector/speedcam_config.json'
+KR_SPEEDCAM_TARGET_SHM_PATH = '/dev/shm/kr_speedcam_target.json'
 WHEEL_SIZE = 52
 WHEEL_WHITE = rl.Color(255, 255, 255, 255)
 WHEEL_GREEN = rl.Color(0, 255, 64, 255)
@@ -129,6 +131,24 @@ class HudRenderer(Widget):
     self._kr_hud_target_enabled: bool = True
     self._kr_cfg_checked_at: float = 0.0
     self._kr_cfg_mtime_ns: int = 0
+    self._kr_target_checked_at: float = 0.0
+    self._kr_target_ms: float = 0.0
+
+  def _read_kr_cam_target_ms(self) -> float:
+    """Read active KR speedcam target speed (m/s) directly from /dev/shm (fixed & section)."""
+    now = rl.get_time()
+    if now - self._kr_target_checked_at >= 0.2:
+      self._kr_target_checked_at = now
+      try:
+        with open(KR_SPEEDCAM_TARGET_SHM_PATH, encoding='ascii') as f:
+          data = json.load(f)
+        if isinstance(data, dict) and (time.time() - float(data.get('ts') or 0.0)) < 3.0:
+          self._kr_target_ms = float(data.get('target_ms') or 0.0)
+        else:
+          self._kr_target_ms = 0.0
+      except Exception:
+        self._kr_target_ms = 0.0
+    return self._kr_target_ms
 
   def _show_kr_hud_target(self) -> bool:
     """Return whether HA speedcam config allows displaying camera target speed on HUD."""
@@ -263,12 +283,14 @@ class HudRenderer(Widget):
   def _draw_set_speed(self, rect: rl.Rectangle) -> None:
     """Draw the MAX speed indicator box."""
     kr_cam_target = None
-    if self._show_kr_hud_target() and self.is_cruise_set and ui_state.received_since_started("longitudinalPlanSP"):
-      lp_sp = ui_state.sm["longitudinalPlanSP"]
-      if lp_sp.longitudinalPlanSource == custom.LongitudinalPlanSP.LongitudinalPlanSource.speedLimitAssist:
-        vt_ms = float(lp_sp.vTarget)
-        if 0.0 < vt_ms < (self.set_speed * CV.KPH_TO_MS - 0.5):
-          kr_cam_target = vt_ms * (CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH)
+    if self._show_kr_hud_target() and self.is_cruise_set:
+      vt_ms = self._read_kr_cam_target_ms()
+      if vt_ms <= 0.0 and ui_state.received_since_started("longitudinalPlanSP"):
+        lp_sp = ui_state.sm["longitudinalPlanSP"]
+        if lp_sp.longitudinalPlanSource == custom.LongitudinalPlanSP.LongitudinalPlanSource.speedLimitAssist:
+          vt_ms = float(lp_sp.vTarget)
+      if 0.0 < vt_ms < (self.set_speed * CV.KPH_TO_MS - 0.2):
+        kr_cam_target = vt_ms * (CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH)
 
     visible = (kr_cam_target is not None or 0 < rl.get_time() - self._set_speed_changed_time < SET_SPEED_PERSISTENCE) and self._can_draw_top_icons
     engaged = 1 - self._status.weight(UIStatus.DISENGAGED)
