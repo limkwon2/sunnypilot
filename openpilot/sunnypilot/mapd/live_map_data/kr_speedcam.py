@@ -23,6 +23,7 @@ DB_V2_PATH = Path("/data/sunnypilot-collector/kr_speedcams_v2.sqlite3")
 DB_PATH = Path("/data/sunnypilot-collector/kr_speedcams.sqlite3")
 COLLECTOR_CFG_PATH = Path("/data/sunnypilot-collector/config.json")
 LOCAL_CFG_PATH = Path("/data/sunnypilot-collector/speedcam_config.json")
+CUSTOM_CAMS_PATH = Path("/data/sunnypilot-collector/custom_cams.json")
 OVERSPEED_SHM_PATH = Path("/dev/shm/kr_overspeed_active")
 TARGET_SHM_PATH = Path("/dev/shm/kr_speedcam_target.json")
 
@@ -219,7 +220,12 @@ class KrSpeedCamLookup:
     self._last_shm_ts = 0.0
     self._last_target_shm_ts = 0.0
     self._last_synced_rev = 0
+    self._custom_cams: list[dict[str, Any]] = []
+    self._custom_cams_mtime_ns: int = 0
+    self._custom_cams_checked_at: float = 0.0
+    self._last_custom_rev: int = -1
     self._load_local_cfg()
+    self._load_custom_cams_if_changed(force=True)
 
     if start_cfg_sync:
       t = threading.Thread(target=self._cfg_sync_loop, name="kr_speedcam_cfg_sync", daemon=True)
@@ -251,7 +257,69 @@ class KrSpeedCamLookup:
     except Exception:
       pass
 
+  def _load_custom_cams_if_changed(self, force: bool = False) -> list[dict[str, Any]]:
+    now = time.monotonic()
+    if (not force) and (now - self._custom_cams_checked_at) < 2.0:
+      return self._custom_cams
+    self._custom_cams_checked_at = now
+    try:
+      if not CUSTOM_CAMS_PATH.exists():
+        if self._custom_cams:
+          with self._lock:
+            self._custom_cams = []
+            self._custom_cams_mtime_ns = 0
+        return self._custom_cams
+      st = os.stat(CUSTOM_CAMS_PATH)
+      if (not force) and st.st_mtime_ns == self._custom_cams_mtime_ns:
+        return self._custom_cams
+      raw = json.loads(CUSTOM_CAMS_PATH.read_text(encoding="utf-8"))
+      arr = raw.get("cameras") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+      parsed_cams: list[dict[str, Any]] = []
+      kind_map = {
+        "fixed": ("1", 0),
+        "signal": ("2", 0),
+        "section_start": ("1", 1),
+        "section_end": ("1", 2),
+        "mobile_box": ("9", 0),
+      }
+      for idx, item in enumerate(arr or []):
+        if not isinstance(item, dict):
+          continue
+        try:
+          lat_v = float(item.get("lat"))
+          lon_v = float(item.get("lon"))
+          lim_v = int(item.get("limit_kph"))
+          cid_v = int(item.get("id") or (900001 + idx))
+        except (TypeError, ValueError):
+          continue
+        if not (32.0 <= lat_v <= 39.5 and 124.0 <= lon_v <= 132.0 and 20 <= lim_v <= 150):
+          continue
+        ct, sp = kind_map.get(str(item.get("cam_kind") or "fixed"), ("1", 0))
+        brg_raw = item.get("bearing")
+        try:
+          brg_v = float(brg_raw) if brg_raw is not None else None
+        except (TypeError, ValueError):
+          brg_v = None
+        parsed_cams.append({
+          "id": cid_v if cid_v >= 900000 else (900001 + idx),
+          "lat": lat_v,
+          "lon": lon_v,
+          "limit_kph": lim_v,
+          "cam_type": ct,
+          "section_pos": sp,
+          "bearing": brg_v,
+        })
+      with self._lock:
+        self._custom_cams = parsed_cams
+        self._custom_cams_mtime_ns = st.st_mtime_ns
+        if isinstance(raw, dict) and "rev" in raw:
+          self._last_custom_rev = int(raw.get("rev") or 0)
+    except Exception:
+      pass
+    return self._custom_cams
+
   def _cfg_sync_loop(self) -> None:
+    loop_idx = 0
     while True:
       try:
         if COLLECTOR_CFG_PATH.exists():
@@ -267,7 +335,8 @@ class KrSpeedCamLookup:
               parsed = urllib.parse.urlparse(str(ep))
               if not parsed.scheme or not parsed.netloc:
                 continue
-              url = f"{parsed.scheme}://{parsed.netloc}/api/sunnypilot_arteon/speedcam_config"
+              base = f"{parsed.scheme}://{parsed.netloc}"
+              url = f"{base}/api/sunnypilot_arteon/speedcam_config"
               if self._last_synced_rev > 0:
                 url = f"{url}?ack_rev={self._last_synced_rev}"
               if url in seen_bases:
@@ -290,9 +359,26 @@ class KrSpeedCamLookup:
                       LOCAL_CFG_PATH.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
                       if new_rev > self._last_synced_rev:
                         self._last_synced_rev = new_rev
-                        ack_url = f"{parsed.scheme}://{parsed.netloc}/api/sunnypilot_arteon/speedcam_config?ack_rev={new_rev}"
+                        ack_url = f"{base}/api/sunnypilot_arteon/speedcam_config?ack_rev={new_rev}"
                         try:
                           urllib.request.urlopen(urllib.request.Request(ack_url, headers={"Authorization": f"Bearer {token}"}), timeout=3.0).read()
+                        except Exception:
+                          pass
+                      # Sync user-accepted custom speedcams every ~15s (5 x 3s)
+                      if (loop_idx % 5) == 0:
+                        try:
+                          c_url = f"{base}/api/sunnypilot_arteon/custom_cams?env=prod"
+                          c_req = urllib.request.Request(c_url, headers={"Authorization": f"Bearer {token}"})
+                          with urllib.request.urlopen(c_req, timeout=4.0) as c_resp:
+                            if c_resp.status == 200:
+                              c_raw = c_resp.read().decode("utf-8")
+                              c_data = json.loads(c_raw)
+                              c_rev = int(c_data.get("rev") or 0) if isinstance(c_data, dict) else 0
+                              if (not CUSTOM_CAMS_PATH.exists()) or (c_rev != self._last_custom_rev):
+                                tmp_p = CUSTOM_CAMS_PATH.with_suffix(".tmp")
+                                tmp_p.write_text(c_raw, encoding="utf-8")
+                                tmp_p.replace(CUSTOM_CAMS_PATH)
+                                self._last_custom_rev = c_rev
                         except Exception:
                           pass
                       break
@@ -300,6 +386,7 @@ class KrSpeedCamLookup:
                 continue
       except Exception:
         pass
+      loop_idx += 1
       time.sleep(3.0)
 
   def _try_open_v2(self) -> sqlite3.Connection | None:
@@ -556,6 +643,20 @@ class KrSpeedCamLookup:
     except Exception:
       return None
 
+    for cc in self._load_custom_cams_if_changed():
+      clat_c, clon_c = cc["lat"], cc["lon"]
+      if (lat - dlat) <= clat_c <= (lat + dlat) and (lon - dlon) <= clon_c <= (lon + dlon):
+        brg_c = cc.get("bearing")
+        rows.append((
+          cc["id"], clat_c, clon_c, cc["limit_kph"], cc["cam_type"], cc["section_pos"], 0.0,
+          "", "", "",
+          "matched" if brg_c is not None else "unmatched",
+          brg_c,
+          1 if brg_c is not None else 0,
+          "",
+          1.0 if brg_c is not None else 0.0,
+        ))
+
     offset_kph = int(cfg.get("offset_kph", 0))
     best: dict[str, Any] | None = None
     best_coord: tuple[float, float] | None = None
@@ -796,6 +897,14 @@ class KrSpeedCamLookup:
       ).fetchall()
     except Exception:
       return None
+
+    for cc in self._load_custom_cams_if_changed():
+      clat_c, clon_c = cc["lat"], cc["lon"]
+      if (lat - dlat) <= clat_c <= (lat + dlat) and (lon - dlon) <= clon_c <= (lon + dlon):
+        rows.append((
+          cc["id"], clat_c, clon_c, cc["limit_kph"], cc["cam_type"], cc["section_pos"], 0.0,
+          "", "", "",
+        ))
 
     offset_kph = int(cfg.get("offset_kph", 0))
     best: dict[str, Any] | None = None
